@@ -4,6 +4,10 @@ A portable, offline Windows controller for the wired Razer BlackWidow V3 (USB 15
 
 ![KeyWeft showing the BlackWidow V3 keyboard, per-key colors, and assignment controls](assets/KeyWeft-screenshot.png)
 
+## Memory use
+
+On the developer’s PC, KeyWeft 1.1.0 uses about **14 MB of RAM** (private working set) while idle in the tray. On the same PC, Razer Synapse and Chroma were observed using about **200–300 MB combined**. That’s roughly **93–95% less RAM** for KeyWeft on this setup.
+
 ## Run
 
 Launch `KeyWeft.exe` from a writable folder on 64-bit Windows 10 or 11. The app creates `KeyWeft.json` alongside the executable on the first saved change. Keep that file with the executable when moving your profiles.
