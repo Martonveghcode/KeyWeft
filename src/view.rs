@@ -1,8 +1,8 @@
 use crate::{
-    config::{Binding, Color, PALETTE_NAMES, Theme},
+    config::{Color, PALETTE_NAMES, Theme},
     dialogs::colorref,
     layout::{BOARD_WIDTH, KEYS},
-    ui::{Action, App, Field, Page},
+    ui::{Action, App, AssignmentType, Field, Page},
     wide,
 };
 use std::{io, ptr::null_mut};
@@ -24,13 +24,13 @@ const MODAL: usize = 2;
 const KEY: usize = 3;
 const KEY_TEXT: usize = 4;
 const BUTTON: usize = 5;
-const BORDER: usize = 6;
 const ACCENT: usize = 7;
 const ON_ACCENT: usize = 8;
 const TEXT: usize = 9;
 const MUTED: usize = 10;
 const ALERT: usize = 11;
 const MARGIN: f32 = 29.;
+const KEY_GAP: f32 = 4.;
 
 pub struct Hit {
     pub rect: RECT,
@@ -252,6 +252,50 @@ impl Canvas<'_> {
         }
     }
 
+    fn enter_key(&self, x: f32, top: f32, unit: f32, fill: Color, outline: Color) {
+        // The ISO Enter is a single stepped keycap. The lower section is indented
+        // to leave room for the neighboring key to its left.
+        let left = x + 13.5 * unit;
+        let right = x + 14.5 * unit - KEY_GAP;
+        let step = x + 13.75 * unit;
+        // Put the step between rows, clear of the Ç key's top edge.
+        let middle = top + unit - KEY_GAP / 2.;
+        let bottom = top + 2. * unit - KEY_GAP;
+        let points = [
+            (left, top),
+            (right, top),
+            (right, bottom),
+            (step, bottom),
+            (step, middle),
+            (left, middle),
+        ];
+        unsafe {
+            let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
+            let brush = SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            SetDCPenColor(self.dc, colorref(fill));
+            SetDCBrushColor(self.dc, colorref(fill));
+            let pixels = points.map(|(x, y)| POINT {
+                x: (x * self.scale).round() as i32,
+                y: (y * self.scale).round() as i32,
+            });
+            Polygon(self.dc, pixels.as_ptr(), pixels.len() as i32);
+            SelectObject(self.dc, pen);
+            SelectObject(self.dc, brush);
+        }
+        self.stroke(
+            [
+                (left, top),
+                (right, top),
+                (right, bottom),
+                (step, bottom),
+                (step, middle),
+                (left, middle),
+                (left, top),
+            ],
+            outline,
+        );
+    }
+
     fn text(&self, r: BoxRect, value: &str, face: Face, color: usize, align: u32) {
         if value.is_empty() {
             return;
@@ -287,15 +331,6 @@ impl Canvas<'_> {
             if hover || focus {
                 self.glass(r, self.swatch(ACCENT), 33, 10.);
             }
-            self.outline(
-                r,
-                if hover || focus {
-                    mix(self.swatch(BORDER), self.swatch(ACCENT), 59)
-                } else {
-                    self.swatch(BORDER)
-                },
-                10.,
-            );
         }
         if focus {
             self.outline(r.inset(-2.), self.swatch(ACCENT), 12.);
@@ -314,7 +349,6 @@ impl Canvas<'_> {
     }
 
     fn card(&self, r: BoxRect) {
-        self.glass(BoxRect(r.0, r.1 + 6., r.2, r.3), [8, 11, 16], 54, 22.);
         self.glass(r, self.swatch(PANEL), 236, 22.);
     }
 }
@@ -474,9 +508,14 @@ pub fn paint(app: &mut App, window: HWND, dc: HDC) {
         if app.controls_dirty.replace(false) {
             app.hits = layers.rebuild_controls(app, width, height, scale);
         }
-        app.backdrop
-            .draw(layers.frame.dc, width, height, scale, base, app.animate);
         unsafe {
+            // Finish GDI access to the DIB before updating its pixels directly.
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(
+                layers.frame.pixels,
+                width as usize * height as usize,
+            );
+            app.backdrop.rasterize(pixels, width, height, scale, base);
             GdiAlphaBlend(
                 layers.frame.dc,
                 0,
@@ -498,8 +537,7 @@ pub fn paint(app: &mut App, window: HWND, dc: HDC) {
             BitBlt(dc, 0, 0, width, height, layers.frame.dc, 0, 0, SRCCOPY);
         }
     } else {
-        app.backdrop
-            .draw(dc, width, height, scale, base, app.animate);
+        app.backdrop.draw(dc, width, height, scale, base);
         let fonts = create_fonts(app, scale);
         app.hits = draw_controls(app, dc, null_mut(), width, height, scale, fonts);
         unsafe {
@@ -560,7 +598,7 @@ fn navigation_bounds(width: f32) -> BoxRect {
 }
 
 fn control_bounds(width: f32) -> BoxRect {
-    BoxRect(width - 102., 21., 78., 32.)
+    BoxRect(width - 89., 10., 78., 28.)
 }
 
 pub fn drag_area(window: HWND, client_width: i32, point: POINT) -> bool {
@@ -592,20 +630,17 @@ fn window_controls(p: &mut Canvas<'_>) {
     {
         let r = BoxRect(bounds.0 + index as f32 * 26., bounds.1, 26., bounds.3);
         let (x, y) = (r.0 + r.2 / 2., r.1 + r.3 / 2.);
-        let dot = BoxRect(x - 7., y - 7., 14., 14.);
-        p.dot(BoxRect(dot.0, dot.1 + 1., dot.2, dot.3), [20, 22, 28]);
+        let button = BoxRect(x - 8.8, y - 8.8, 17.6, 17.6);
         let focused = p.focus == Some(action);
         let hovered = p.hover == Some(action);
-        p.dot(
-            dot,
-            if hovered {
-                mix(fill, [255; 3], 23)
-            } else {
-                fill
-            },
-        );
+        let color = if hovered {
+            mix(fill, [255; 3], 23)
+        } else {
+            fill
+        };
+        p.surface(button, color, color, 4.);
         if focused {
-            p.outline(dot.inset(-3.), p.swatch(TEXT), 10.);
+            p.outline(button.inset(-3.), p.swatch(TEXT), 6.);
         }
         match action {
             Action::ExpandWindow => {
@@ -635,14 +670,7 @@ fn window_controls(p: &mut Canvas<'_>) {
 
 fn header(p: &mut Canvas<'_>, app: &App) {
     let nav = navigation_bounds(p.width);
-    p.glass(
-        BoxRect(nav.0, nav.1 + 6., nav.2, nav.3),
-        [5, 7, 10],
-        60,
-        22.,
-    );
     p.glass(nav, [17, 21, 27], 214, 22.);
-    p.outline(nav, p.swatch(BORDER), 22.);
     for (index, (page, label)) in [(Page::Keyboard, "Keyboard"), (Page::Settings, "Settings")]
         .into_iter()
         .enumerate()
@@ -652,20 +680,11 @@ fn header(p: &mut Canvas<'_>, app: &App) {
         let active = app.page == page;
         let focus = p.focus == Some(action);
         let hover = p.hover == Some(action);
-        if active {
-            p.glass(BoxRect(r.0, r.1 + 3., r.2, r.3), p.swatch(ACCENT), 22, 11.);
-        }
         if active || hover || focus {
             p.glass(r, p.swatch(ACCENT), 33, 10.);
-            p.outline(
-                r,
-                mix(
-                    p.swatch(PANEL),
-                    p.swatch(ACCENT),
-                    if focus { 80 } else { 41 },
-                ),
-                10.,
-            );
+            if focus {
+                p.outline(r.inset(-2.), p.swatch(TEXT), 12.);
+            }
         }
         p.text(
             r,
@@ -724,52 +743,46 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         let r = BoxRect(
             origin + key.x * unit,
             top + 13. + (key.y + row_gap) * unit,
-            key.width * unit - 4.,
-            key.height * unit - 4.,
+            key.width * unit - KEY_GAP,
+            key.height * unit - KEY_GAP,
         );
         let light = profile
             .light(key.led, app.shifted)
             .map(|light| light.effective(profile.brightness(app.shifted)));
         let base = p.swatch(KEY);
-        let fill = light
+        let mut fill = light
             .filter(|rgb| *rgb != [0, 0, 0])
             .map_or(base, |rgb| mix(base, rgb, 19));
         let action = Action::SelectKey(index);
-        let border = if app.selected == index || p.focus == Some(action) || p.hover == Some(action)
-        {
-            p.swatch(ACCENT)
-        } else {
-            fill
-        };
+        if app.selected == index || p.hover == Some(action) {
+            fill = mix(fill, p.swatch(ACCENT), 24);
+        }
         if key.scan == 28 {
             let upper = BoxRect(
                 origin + 13.5 * unit,
                 top + 13. + 2.27 * unit,
-                unit - 4.,
-                unit - 4.,
+                unit - KEY_GAP,
+                unit - KEY_GAP / 2.,
             );
-            p.surface(
-                BoxRect(upper.0, upper.1 + 3., upper.2, upper.3),
-                [12, 16, 22],
-                [12, 16, 22],
-                8.,
-            );
-            p.surface(upper, fill, border, 8.);
+            let outline = if p.focus == Some(action) {
+                p.swatch(TEXT)
+            } else {
+                fill
+            };
+            p.enter_key(origin, upper.1, unit, fill, outline);
             p.hits.push(Hit {
                 rect: upper.px(p.scale),
                 action,
             });
+        } else {
+            p.surface(r, fill, fill, 8.);
+            if p.focus == Some(action) {
+                p.outline(r.inset(-2.), p.swatch(TEXT), 10.);
+            }
         }
-        p.surface(
-            BoxRect(r.0, r.1 + 3., r.2, r.3),
-            [12, 16, 22],
-            [12, 16, 22],
-            8.,
-        );
-        p.surface(r, fill, border, 8.);
         let name = if key.scan == 28 {
             "↵"
-        } else if key.scan == 14 && unit < 40. {
+        } else if key.scan == 14 {
             "⌫"
         } else {
             key.label
@@ -781,14 +794,6 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
             KEY_TEXT,
             DT_CENTER,
         );
-        if let Some(rgb) = light {
-            p.surface(
-                BoxRect(r.0 + r.2 * 0.22, r.1 + r.3 - 5., r.2 * 0.56, 2.),
-                rgb,
-                rgb,
-                2.,
-            );
-        }
         if profile.bindings(app.shifted).contains_key(&key.scan)
             || profile.hypershift.hold_key() == Some(key.scan)
         {
@@ -800,17 +805,19 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         });
     }
     let y = top + deck_height + 13.;
-    p.card(BoxRect(MARGIN, y, p.width - MARGIN * 2., 68.));
+    let bar_width = 574.;
+    let bar_x = (p.width - bar_width) / 2.;
+    p.card(BoxRect(bar_x, y, bar_width, 68.));
     let key = app.key();
     let light = profile.light(key.led, app.shifted);
     p.left(
-        BoxRect(MARGIN + 15., y + 8., 112., 25.),
+        BoxRect(bar_x + 15., y + 8., 112., 25.),
         key.label,
         Face::Section,
         TEXT,
     );
     p.left(
-        BoxRect(MARGIN + 15., y + 33., 106., 25.),
+        BoxRect(bar_x + 15., y + 33., 106., 25.),
         if app.shifted {
             "Hypershift layer"
         } else {
@@ -819,7 +826,7 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         Face::Small,
         MUTED,
     );
-    let lighting_x = MARGIN + 133.;
+    let lighting_x = bar_x + 133.;
     p.button(
         BoxRect(lighting_x, y + 15., 125., 37.),
         &light.map_or_else(
@@ -836,32 +843,11 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         false,
     );
     let assignment_x = lighting_x + 264.;
-    let details_width = (right - assignment_x - 166.).max(40.);
     let binding = profile.bindings(app.shifted).get(&key.scan);
     let hold = profile.hypershift.hold_key() == Some(key.scan);
-    let details = if key.scan == 0 {
-        "Lighting only".into()
-    } else if hold {
-        "Hypershift hold key".into()
-    } else if let Some(binding) = binding {
-        match binding {
-            Binding::Text(value) => format!("Text · {} characters", value.chars().count()),
-            _ => format!("{} · {}", binding.label(), binding.value()),
-        }
-    } else if app.shifted {
-        "Uses Standard assignment".into()
-    } else {
-        "Default key behavior".into()
-    };
-    p.left(
-        BoxRect(assignment_x, y + 15., details_width, 37.),
-        &details,
-        Face::Body,
-        TEXT,
-    );
     if key.scan != 0 && !hold {
         p.button(
-            BoxRect(right - 151., y + 15., 134., 37.),
+            BoxRect(assignment_x, y + 15., 162., 37.),
             if binding.is_some() {
                 "Edit assignment"
             } else {
@@ -1025,10 +1011,12 @@ fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
         let highlight = p.hover == Some(action) || p.focus == Some(action);
         if highlight {
             p.glass(r, p.swatch(ACCENT), 33, 10.);
-            p.outline(r, p.swatch(ACCENT), 10.);
+            if p.focus == Some(action) {
+                p.outline(r.inset(-2.), p.swatch(TEXT), 12.);
+            }
         }
         let rgb = p.swatch(i);
-        p.surface(BoxRect(x + 5., y + 7., 30., 30.), rgb, p.swatch(BORDER), 7.);
+        p.surface(BoxRect(x + 5., y + 7., 30., 30.), rgb, rgb, 7.);
         p.left(
             BoxRect(x + 43., y + 2., cell - 46., 23.),
             label,
@@ -1080,8 +1068,8 @@ fn footer(p: &Canvas<'_>, app: &App) {
 }
 
 fn editor_box(w: f32, h: f32, field: Field) -> BoxRect {
-    let size = if matches!(field, Field::Text) {
-        282.
+    let size = if matches!(field, Field::Assignment) {
+        324.
     } else {
         192.
     };
@@ -1091,10 +1079,15 @@ fn editor_box(w: f32, h: f32, field: Field) -> BoxRect {
 fn input_box(panel: BoxRect, field: Field) -> BoxRect {
     BoxRect(
         panel.0 + 19.,
-        panel.1 + 80.,
+        panel.1
+            + if matches!(field, Field::Assignment) {
+                140.
+            } else {
+                80.
+            },
         panel.2 - 38.,
-        if matches!(field, Field::Text) {
-            124.
+        if matches!(field, Field::Assignment) {
+            104.
         } else {
             34.
         },
@@ -1118,7 +1111,6 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
     p.glass(BoxRect(0., 0., p.width, p.height), p.swatch(MODAL), 170, 0.);
     let panel = editor_box(p.width, p.height, field);
     p.card(panel);
-    p.outline(panel, p.swatch(BORDER), 22.);
     p.left(
         BoxRect(panel.0 + 19., panel.1 + 13., panel.2 - 38., 29.),
         field.title(),
@@ -1136,10 +1128,74 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
         Face::Small,
         if app.error { ALERT } else { MUTED },
     );
+    if let Field::Assignment = field {
+        let kind = app
+            .editor
+            .as_ref()
+            .map(|editor| editor.assignment_type)
+            .unwrap_or(AssignmentType::Website);
+        let x = panel.0 + 19.;
+        let width = (panel.2 - 38. - 18.) / 4.;
+        for (index, option) in [
+            AssignmentType::Website,
+            AssignmentType::Executable,
+            AssignmentType::File,
+            AssignmentType::Text,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.button(
+                BoxRect(x + index as f32 * (width + 6.), panel.1 + 78., width, 34.),
+                option.label(),
+                Action::AssignmentType(option),
+                option == kind,
+            );
+        }
+        let title = match kind {
+            AssignmentType::Website => "Website address",
+            AssignmentType::Executable => "Executable path",
+            AssignmentType::File => "File path",
+            AssignmentType::Text => "Text to insert",
+        };
+        p.left(
+            BoxRect(x, panel.1 + 115., 250., 22.),
+            title,
+            Face::Small,
+            MUTED,
+        );
+        if matches!(kind, AssignmentType::Executable | AssignmentType::File) {
+            p.button(
+                BoxRect(panel.0 + panel.2 - 103., panel.1 + 110., 84., 27.),
+                "Browse",
+                Action::AssignmentBrowse,
+                false,
+            );
+        }
+        if app
+            .config
+            .active()
+            .bindings(app.shifted)
+            .contains_key(&app.key().scan)
+        {
+            p.button(
+                BoxRect(x, panel.1 + panel.3 - 54., 35., 36.),
+                "×",
+                Action::AssignmentDelete,
+                false,
+            );
+            p.left(
+                BoxRect(x + 43., panel.1 + panel.3 - 54., 112., 36.),
+                "Remove",
+                Face::Small,
+                MUTED,
+            );
+        }
+    }
     p.surface(
         input_box(panel, field),
         p.swatch(BUTTON),
-        p.swatch(BORDER),
+        p.swatch(BUTTON),
         8.,
     );
     let right = panel.0 + panel.2 - 19.;
@@ -1174,35 +1230,4 @@ pub fn set_window_appearance(window: HWND) {
             4,
         );
     };
-}
-
-pub fn app_icon() -> Option<HICON> {
-    let mut pixels = [0u32; 32 * 32];
-    let mut mask = [0xffu8; 128];
-    for y in 4..28 {
-        for x in 3..29 {
-            let inset = if (7..25).contains(&y) { 0 } else { 3 };
-            if x < 3 + inset || x >= 29 - inset {
-                continue;
-            }
-            let key = (9..=22).contains(&y)
-                && (y - 9) % 5 < 3
-                && (7..=25).contains(&x)
-                && (x - 7) % 5 < 3;
-            pixels[y * 32 + x] = if key { 0xff141920 } else { 0xff4b66b8 };
-            mask[y * 4 + x / 8] &= !(0x80 >> (x % 8));
-        }
-    }
-    let icon = unsafe {
-        CreateIcon(
-            null_mut(),
-            32,
-            32,
-            1,
-            32,
-            mask.as_ptr(),
-            pixels.as_ptr().cast(),
-        )
-    };
-    (!icon.is_null()).then_some(icon)
 }

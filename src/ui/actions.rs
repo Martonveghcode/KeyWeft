@@ -13,6 +13,9 @@ impl App {
                 action,
                 Action::SaveEdit
                     | Action::CancelEdit
+                    | Action::AssignmentType(_)
+                    | Action::AssignmentBrowse
+                    | Action::AssignmentDelete
                     | Action::ExpandWindow
                     | Action::MinimizeWindow
                     | Action::CloseWindow
@@ -62,7 +65,7 @@ impl App {
                     dialogs::color(self.window, light.color, &mut self.custom_colors)
                 {
                     light.color = color;
-                    self.commit(next, "Key color saved");
+                    self.commit(next, "");
                 }
             }
             Action::SetLightBrightness => {
@@ -78,6 +81,9 @@ impl App {
                 &self.config.active().brightness(self.shifted).to_string(),
             ),
             Action::Assignment if key.scan != 0 => self.assignment(key.scan),
+            Action::AssignmentType(kind) => self.change_assignment_type(kind),
+            Action::AssignmentBrowse => self.browse_assignment(),
+            Action::AssignmentDelete => self.delete_assignment(),
             Action::Assignment => (),
             Action::BackupFolder => {
                 if let Some(folder) =
@@ -161,89 +167,76 @@ impl App {
     }
 
     fn assignment(&mut self, scan: u16) {
-        let options = [
-            (1, "Website"),
-            (2, "Executable (.exe)"),
-            (3, "File"),
-            (4, "Insert text"),
-            (0, ""),
-            (
-                5,
-                if self.shifted {
-                    "Use Standard assignment"
-                } else {
-                    "Clear assignment"
-                },
-            ),
-        ];
-        let command = dialogs::menu(
-            self.window,
-            options.into_iter().map(|(id, name)| (id, name.into())),
+        let binding = self
+            .config
+            .active()
+            .bindings(self.shifted)
+            .get(&scan)
+            .cloned();
+        self.start_edit(
+            Field::Assignment,
+            binding.as_ref().map_or("", Binding::value),
         );
-        match command {
-            1 => {
-                let initial = self
-                    .config
-                    .active()
-                    .bindings(self.shifted)
-                    .get(&scan)
-                    .and_then(|b| {
-                        if let Binding::Website(value) = b {
-                            Some(value.clone())
-                        } else {
-                            None
-                        }
-                    });
-                self.start_edit(Field::Website, initial.as_deref().unwrap_or(""));
+        if let Some(editor) = &mut self.editor {
+            let kind = binding
+                .as_ref()
+                .map_or(AssignmentType::Website, AssignmentType::from_binding);
+            editor.assignment_type = kind;
+            editor.drafts[kind as usize] =
+                binding.map_or_else(String::new, |binding| binding.value().to_owned());
+        }
+    }
+
+    fn editor_text(&self) -> String {
+        let Some(editor) = &self.editor else {
+            return String::new();
+        };
+        let mut buffer = vec![0u16; 8193];
+        let size =
+            unsafe { GetWindowTextW(editor.control, buffer.as_mut_ptr(), buffer.len() as i32) }
+                as usize;
+        String::from_utf16_lossy(&buffer[..size]).replace("\r\n", "\n")
+    }
+
+    fn change_assignment_type(&mut self, kind: AssignmentType) {
+        let text = self.editor_text();
+        if let Some(editor) = &mut self.editor {
+            editor.drafts[editor.assignment_type as usize] = text;
+            editor.assignment_type = kind;
+            let value = editor.drafts[kind as usize].replace('\n', "\r\n");
+            unsafe {
+                SetWindowTextW(editor.control, wide(value).as_ptr());
             }
-            2 | 3 => {
-                let files = if command == 2 {
-                    Files::Executable
-                } else {
-                    Files::Any
-                };
-                if let Some(path) = self.choose_file(files, false) {
-                    let Some(path) = path.to_str() else {
-                        self.set_notice("This path cannot be saved as Unicode.", true);
-                        return;
-                    };
-                    let binding = if command == 2 {
-                        Binding::Executable(path.into())
-                    } else {
-                        Binding::File(path.into())
-                    };
-                    if let Err(error) = binding.validate() {
-                        self.set_notice(error, true);
-                        return;
-                    }
-                    let mut next = self.config.clone();
-                    next.active_mut()
-                        .bindings_mut(self.shifted)
-                        .insert(scan, binding);
-                    self.commit(next, "Assignment saved");
-                }
+        }
+        self.error = false;
+    }
+
+    fn browse_assignment(&mut self) {
+        let kind = match self.editor.as_ref() {
+            Some(editor) => editor.assignment_type,
+            None => return,
+        };
+        let files = match kind {
+            AssignmentType::Executable => Files::Executable,
+            AssignmentType::File => Files::Any,
+            _ => return,
+        };
+        if let Some(path) = self.choose_file(files, false)
+            && let Some(editor) = &self.editor
+        {
+            unsafe {
+                SetWindowTextW(editor.control, wide(path.as_os_str()).as_ptr());
             }
-            4 => {
-                let initial = self
-                    .config
-                    .active()
-                    .bindings(self.shifted)
-                    .get(&scan)
-                    .and_then(|b| {
-                        if let Binding::Text(value) = b {
-                            Some(value.clone())
-                        } else {
-                            None
-                        }
-                    });
-                self.start_edit(Field::Text, initial.as_deref().unwrap_or(""));
-            }
-            5 => {
-                let mut next = self.config.clone();
-                next.active_mut().bindings_mut(self.shifted).remove(&scan);
-                self.commit(next, "Assignment cleared");
-            }
-            _ => (),
+        }
+    }
+
+    fn delete_assignment(&mut self) {
+        let mut next = self.config.clone();
+        next.active_mut()
+            .bindings_mut(self.shifted)
+            .remove(&self.key().scan);
+        if self.commit(next, "Assignment cleared") {
+            self.end_edit();
         }
     }
 
@@ -403,13 +396,13 @@ impl App {
         if self.editor.is_some() {
             return;
         }
-        let multiline = matches!(field, Field::Text);
+        let multiline = matches!(field, Field::Assignment);
         let style = WS_CHILD
             | WS_VISIBLE
             | WS_TABSTOP
             | ES_LEFT as u32
             | if multiline {
-                ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32 | WS_VSCROLL
+                ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32
             } else {
                 ES_AUTOHSCROLL as u32
             };
@@ -449,6 +442,8 @@ impl App {
                 control,
                 font,
                 brush,
+                assignment_type: AssignmentType::Website,
+                drafts: std::array::from_fn(|_| String::new()),
             });
             SendMessageW(control, WM_SETFONT, font as usize, 1);
             SendMessageW(control, EM_SETLIMITTEXT, 8192, 0);
@@ -517,11 +512,13 @@ impl App {
                     Err("Enter a whole number from 0 to 100.")
                 }
             }
-            Field::Text | Field::Website => {
-                let binding = if matches!(editor.field, Field::Text) {
-                    Binding::Text(text.replace("\r\n", "\n"))
-                } else {
-                    Binding::Website(text.trim().into())
+            Field::Assignment => {
+                let value = text.replace("\r\n", "\n");
+                let binding = match editor.assignment_type {
+                    AssignmentType::Website => Binding::Website(value.trim().into()),
+                    AssignmentType::Executable => Binding::Executable(value.trim().into()),
+                    AssignmentType::File => Binding::File(value.trim().into()),
+                    AssignmentType::Text => Binding::Text(value),
                 };
                 binding.validate().map(|()| {
                     next.active_mut()

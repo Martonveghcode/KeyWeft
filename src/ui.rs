@@ -2,7 +2,7 @@ mod actions;
 
 use crate::{
     backdrop::{Backdrop, FrameClock},
-    config::Config,
+    config::{Binding, Config},
     dialogs,
     layout::{KEYS, Key},
     runtime::{Runtime, Status, WM_WORKER},
@@ -64,6 +64,9 @@ pub enum Action {
     SetLightBrightness,
     ProfileBrightness,
     Assignment,
+    AssignmentType(AssignmentType),
+    AssignmentBrowse,
+    AssignmentDelete,
     BackupFolder,
     Backup,
     Restore,
@@ -76,14 +79,40 @@ pub enum Action {
     CancelEdit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentType {
+    Website,
+    Executable,
+    File,
+    Text,
+}
+
+impl AssignmentType {
+    pub fn from_binding(binding: &Binding) -> Self {
+        match binding {
+            Binding::Website(_) => Self::Website,
+            Binding::Executable(_) => Self::Executable,
+            Binding::File(_) => Self::File,
+            Binding::Text(_) => Self::Text,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Website => "Website",
+            Self::Executable => "Executable",
+            Self::File => "File",
+            Self::Text => "Text",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Field {
     Create,
     Rename,
     KeyBrightness,
     ProfileBrightness,
-    Website,
-    Text,
+    Assignment,
     Font,
 }
 
@@ -94,8 +123,7 @@ impl Field {
             Self::Rename => "Rename profile",
             Self::KeyBrightness => "Key brightness (%)",
             Self::ProfileBrightness => "Profile brightness (%)",
-            Self::Website => "Website address",
-            Self::Text => "Insert text",
+            Self::Assignment => "Key assignment",
             Self::Font => "Interface font",
         }
     }
@@ -104,8 +132,7 @@ impl Field {
         match self {
             Self::Create | Self::Rename => "Choose a unique profile name.",
             Self::KeyBrightness | Self::ProfileBrightness => "Enter a whole number from 0 to 100.",
-            Self::Website => "Enter a full http:// or https:// address.",
-            Self::Text => "Enter the text to insert into the focused application.",
+            Self::Assignment => "Choose what happens when you press this key.",
             Self::Font => "Enter a font family, such as Inter or Segoe UI.",
         }
     }
@@ -116,6 +143,8 @@ pub struct Editor {
     control: HWND,
     font: HFONT,
     brush: HBRUSH,
+    pub assignment_type: AssignmentType,
+    pub drafts: [String; 4],
 }
 
 pub struct App {
@@ -129,7 +158,6 @@ pub struct App {
     pub editor: Option<Editor>,
     runtime: Option<Runtime>,
     pub backdrop: Backdrop,
-    pub animate: bool,
     frame_clock: Option<FrameClock>,
     pub drawing: view::RenderCache,
     pub controls_dirty: Cell<bool>,
@@ -191,7 +219,6 @@ impl App {
             editor: None,
             runtime,
             backdrop: Backdrop::default(),
-            animate: false,
             frame_clock: FrameClock::new(window),
             drawing: view::RenderCache::default(),
             controls_dirty: Cell::new(true),
@@ -411,13 +438,14 @@ fn refresh_animation(window: HWND) {
     }
     update(window, |app| {
         let enabled = animate != 0 && app.frame_clock.is_some();
+        let visible = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
+        let running = enabled && visible && unsafe { GetActiveWindow() == window };
         if let Some(clock) = &mut app.frame_clock {
-            let visible = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
-            clock.set_enabled(enabled && visible);
+            clock.set_enabled(running);
         }
-        if app.animate != enabled {
-            app.animate = enabled;
-            app.invalidate();
+        app.backdrop.set_motion(enabled, running);
+        if visible {
+            unsafe { InvalidateRect(window, std::ptr::null(), 0) };
         }
     });
 }
@@ -476,7 +504,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             });
             0
         }
-        WM_SHOWWINDOW | WM_SETTINGCHANGE => {
+        WM_ACTIVATE | WM_SHOWWINDOW | WM_SETTINGCHANGE => {
             unsafe { PostMessageW(window, REFRESH_ANIMATION, 0, 0) };
             unsafe { DefWindowProcW(window, message, w, l) }
         }
@@ -709,7 +737,13 @@ fn message_loop(path: PathBuf) -> io::Result<()> {
     let _typefaces = view::InterFonts::load()?;
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
-        let icon = view::app_icon().unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION));
+        // The icon resource is shared by Explorer, the taskbar, and the tray.
+        let icon = LoadIconW(instance, std::ptr::without_provenance::<u16>(1));
+        let icon = if icon.is_null() {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        };
         let class = wide(CLASS);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -771,7 +805,7 @@ fn message_loop(path: PathBuf) -> io::Result<()> {
                         && editor.control == msg.hwnd
                     {
                         let escape = msg.wParam as u16 == VK_ESCAPE;
-                        let multiline = matches!(editor.field, Field::Text);
+                        let multiline = matches!(editor.field, Field::Assignment);
                         if escape || !multiline || GetKeyState(i32::from(VK_CONTROL)) < 0 {
                             app.action(if escape {
                                 Action::CancelEdit

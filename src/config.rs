@@ -81,15 +81,6 @@ impl Binding {
         }
     }
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Website(_) => "Website",
-            Self::Executable(_) => "Executable",
-            Self::File(_) => "File",
-            Self::Text(_) => "Text",
-        }
-    }
-
     pub fn validate(&self) -> Result<(), &'static str> {
         let value = self.value();
         if value.is_empty() || value.contains('\0') || value.encode_utf16().count() > 8192 {
