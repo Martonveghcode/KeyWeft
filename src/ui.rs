@@ -1,0 +1,674 @@
+mod actions;
+
+use crate::{
+    config::Config,
+    dialogs,
+    layout::{KEYS, Key},
+    runtime::{Runtime, Status, WM_WORKER},
+    view::{self, Hit},
+    wide,
+};
+use std::{cell::RefCell, io, mem::size_of, path::PathBuf, ptr::null_mut};
+use windows_sys::Win32::{
+    Devices::HumanInterfaceDevice::HidD_GetHidGuid,
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        LibraryLoader::GetModuleHandleW,
+        Threading::CreateMutexW,
+    },
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+
+const CLASS: &str = "KeyWeft.MainWindow";
+const TRAY: u32 = WM_APP + 1;
+const SHOW: u32 = WM_APP + 3;
+const EXIT: u32 = WM_APP + 4;
+const RECONNECT_TIMER: usize = 1;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Keyboard,
+    Profiles,
+    Appearance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Page(Page),
+    SelectKey(usize),
+    SelectProfile,
+    ToggleHypershift,
+    HypershiftKey,
+    New,
+    Rename,
+    SetLightColor,
+    SetLightBrightness,
+    ProfileBrightness,
+    Assignment,
+    BackupFolder,
+    Backup,
+    Restore,
+    Synapse,
+    Chroma,
+    ThemeColor(usize),
+    Font,
+    ResetTheme,
+    SaveEdit,
+    CancelEdit,
+}
+
+#[derive(Clone, Copy)]
+pub enum Field {
+    Create,
+    Rename,
+    KeyBrightness,
+    ProfileBrightness,
+    Website,
+    Text,
+    Font,
+}
+
+impl Field {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Create => "New profile",
+            Self::Rename => "Rename profile",
+            Self::KeyBrightness => "Key brightness (%)",
+            Self::ProfileBrightness => "Profile brightness (%)",
+            Self::Website => "Website address",
+            Self::Text => "Insert text",
+            Self::Font => "Interface font",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Create | Self::Rename => "Choose a unique profile name.",
+            Self::KeyBrightness | Self::ProfileBrightness => "Enter a whole number from 0 to 100.",
+            Self::Website => "Enter a full http:// or https:// address.",
+            Self::Text => "Enter the text to insert into the focused application.",
+            Self::Font => "Enter an installed font family, such as Segoe UI.",
+        }
+    }
+}
+
+pub struct Editor {
+    pub field: Field,
+    control: HWND,
+    font: HFONT,
+    brush: HBRUSH,
+}
+
+pub struct App {
+    window: HWND,
+    path: PathBuf,
+    pub config: Config,
+    unreadable: bool,
+    pub page: Page,
+    pub selected: usize,
+    pub shifted: bool,
+    pub editor: Option<Editor>,
+    runtime: Option<Runtime>,
+    pub hardware: String,
+    pub connected: bool,
+    pub firmware: String,
+    pub notice: String,
+    pub error: bool,
+    pub hits: Vec<Hit>,
+    pub hover: Option<Action>,
+    pub keyboard_focus: Option<Action>,
+    custom_colors: [u32; 16],
+    tray: bool,
+    icon: HICON,
+    taskbar_message: u32,
+    device_notification: HDEVNOTIFY,
+}
+
+impl App {
+    fn new(window: HWND, path: PathBuf, icon: HICON, taskbar_message: u32) -> Self {
+        let (config, notice, unreadable) = match Config::restore(&path) {
+            Ok(config) => (config, String::new(), false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Config::default(), String::new(), false)
+            }
+            Err(error) => (
+                Config::default(),
+                format!("Configuration could not be read. Restore a backup to recover. {error}"),
+                true,
+            ),
+        };
+        let runtime = Runtime::start(window);
+        let (runtime, notice, error) = match runtime {
+            Ok(runtime) => (Some(runtime), notice, unreadable),
+            Err(error) => (
+                None,
+                format!("Could not start keyboard workers. {error}"),
+                true,
+            ),
+        };
+        let mut class = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+            ..DEV_BROADCAST_DEVICEINTERFACE_W::default()
+        };
+        let device_notification = unsafe {
+            HidD_GetHidGuid(&mut class.dbcc_classguid);
+            RegisterDeviceNotificationW(
+                window,
+                (&class as *const DEV_BROADCAST_DEVICEINTERFACE_W).cast(),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        };
+        let mut app = Self {
+            window,
+            path,
+            config,
+            unreadable,
+            page: Page::Keyboard,
+            selected: 0,
+            shifted: false,
+            editor: None,
+            runtime,
+            hardware: "Looking for keyboard".into(),
+            connected: false,
+            firmware: String::new(),
+            notice,
+            error,
+            hits: Vec::new(),
+            hover: None,
+            keyboard_focus: None,
+            custom_colors: [0; 16],
+            tray: false,
+            icon,
+            taskbar_message,
+            device_notification,
+        };
+        if let Some(runtime) = &app.runtime {
+            runtime.profile(app.config.active());
+        }
+        app.tray = app.add_tray();
+        app
+    }
+
+    pub fn key(&self) -> Key {
+        KEYS[self.selected]
+    }
+
+    fn set_notice(&mut self, message: impl Into<String>, error: bool) {
+        self.notice = message.into();
+        self.error = error;
+    }
+
+    fn commit(&mut self, next: Config, notice: impl Into<String>) -> bool {
+        if self.unreadable {
+            self.set_notice(
+                "Restore a readable backup before changing this configuration.",
+                true,
+            );
+            return false;
+        }
+        if next == self.config {
+            return true;
+        }
+        if let Err(error) = next.commit(&self.path) {
+            self.set_notice(format!("Could not save configuration. {error}"), true);
+            return false;
+        }
+        let previous = self.config.active();
+        let profile = next.active();
+        if previous != profile
+            && let Some(runtime) = &self.runtime
+        {
+            runtime.profile(profile);
+        }
+        self.config = next;
+        self.set_notice(notice, false);
+        true
+    }
+
+    fn worker_status(&mut self) {
+        let messages: Vec<_> = self
+            .runtime
+            .iter()
+            .flat_map(|runtime| runtime.status.try_iter())
+            .collect();
+        for status in messages {
+            match status {
+                Status::Hardware {
+                    connected,
+                    firmware,
+                    lighting,
+                } => {
+                    self.connected = connected;
+                    self.firmware = firmware.map_or_else(
+                        || "USB".into(),
+                        |(major, minor)| format!("USB · firmware {major}.{minor}"),
+                    );
+                    self.hardware = match lighting {
+                        Ok(true) => "Lighting applied".into(),
+                        Ok(false) => "Keyboard connected".into(),
+                        Err(error) => {
+                            self.set_notice(error, true);
+                            if connected {
+                                "Lighting update failed".into()
+                            } else {
+                                "Keyboard unavailable".into()
+                            }
+                        }
+                    };
+                }
+                Status::AssignmentError(error) => self.set_notice(error, true),
+            }
+        }
+    }
+
+    fn tray_data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.window,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: self.icon,
+            szTip: {
+                let mut text = [0; 128];
+                let label = wide("KeyWeft · BlackWidow V3");
+                text[..label.len()].copy_from_slice(&label);
+                text
+            },
+            ..NOTIFYICONDATAW::default()
+        }
+    }
+
+    fn add_tray(&self) -> bool {
+        unsafe { Shell_NotifyIconW(NIM_ADD, &self.tray_data()) != 0 }
+    }
+
+    fn show(&self) {
+        unsafe {
+            if IsIconic(self.window) != 0 {
+                ShowWindow(self.window, SW_RESTORE)
+            } else {
+                ShowWindow(self.window, SW_SHOW)
+            };
+            SetForegroundWindow(self.window);
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe { InvalidateRect(self.window, std::ptr::null(), 0) };
+    }
+
+    fn shutdown(&mut self) {
+        self.end_edit();
+        if self.tray {
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &self.tray_data()) };
+        }
+        if !self.device_notification.is_null() {
+            unsafe { UnregisterDeviceNotification(self.device_notification) };
+        }
+        Runtime::pause_assignments(true);
+    }
+}
+
+fn update(window: HWND, f: impl FnOnce(&mut App)) -> bool {
+    APP.with(|app| {
+        if let Ok(mut app) = app.try_borrow_mut()
+            && let Some(app) = app.as_mut().filter(|app| app.window == window)
+        {
+            f(app);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn hit(app: &App, param: LPARAM) -> Option<Action> {
+    let x = param as i16 as i32;
+    let y = (param >> 16) as i16 as i32;
+    app.hits
+        .iter()
+        .rev()
+        .find(|hit| {
+            let rect = hit.rect;
+            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+        })
+        .map(|hit| hit.action)
+}
+
+unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        WM_PAINT => unsafe {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(window, &mut paint);
+            update(window, |app| view::paint(app, window, dc));
+            EndPaint(window, &paint);
+            0
+        },
+        WM_ERASEBKGND => 1,
+        WM_GETMINMAXINFO => unsafe {
+            let limits = &mut *(l as *mut MINMAXINFO);
+            let scale = view::scale(window);
+            limits.ptMinTrackSize.x = (930. * scale) as i32;
+            limits.ptMinTrackSize.y = (662. * scale) as i32;
+            0
+        },
+        WM_DPICHANGED => unsafe {
+            let rect = &*(l as *const RECT);
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            0
+        },
+        WM_SIZE => {
+            update(window, |app| {
+                app.resize_edit();
+                app.invalidate();
+            });
+            0
+        }
+        WM_MOUSEMOVE => {
+            update(window, |app| {
+                let target = hit(app, l);
+                if target != app.hover {
+                    app.hover = target;
+                    app.invalidate();
+                }
+                let cursor = if target.is_some() {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
+            });
+            0
+        }
+        WM_LBUTTONUP => {
+            update(window, |app| {
+                app.keyboard_focus = None;
+                if let Some(action) = hit(app, l) {
+                    app.action(action);
+                }
+            });
+            0
+        }
+        WM_KEYDOWN => {
+            update(window, |app| {
+                if w == usize::from(VK_TAB) {
+                    let index = app
+                        .keyboard_focus
+                        .and_then(|focus| app.hits.iter().position(|hit| hit.action == focus));
+                    let len = app.hits.len();
+                    if len > 0 {
+                        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) < 0 };
+                        let start = index.map_or(if shift { 0 } else { len - 1 }, |i| i);
+                        let next = (1..=len)
+                            .map(|offset| {
+                                if shift {
+                                    (start + len - offset) % len
+                                } else {
+                                    (start + offset) % len
+                                }
+                            })
+                            .find(|&i| Some(app.hits[i].action) != app.keyboard_focus);
+                        if let Some(next) = next {
+                            app.keyboard_focus = Some(app.hits[next].action);
+                        }
+                        app.invalidate();
+                    }
+                } else if matches!(w as u16, VK_RETURN | VK_SPACE)
+                    && let Some(action) = app.keyboard_focus
+                {
+                    app.action(action);
+                } else if w == usize::from(VK_ESCAPE) && app.editor.is_some() {
+                    app.action(Action::CancelEdit);
+                }
+            });
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let mut brush = 0;
+            update(window, |app| {
+                if let Some(editor) = &app.editor {
+                    unsafe {
+                        let colors = &app.config.theme.colors;
+                        SetTextColor(w as HDC, dialogs::colorref(colors[9]));
+                        SetBkColor(w as HDC, dialogs::colorref(colors[5]));
+                    }
+                    brush = editor.brush as LRESULT;
+                }
+            });
+            brush
+        }
+        WM_WORKER => {
+            update(window, |app| {
+                app.worker_status();
+                app.invalidate();
+            });
+            0
+        }
+        WM_DEVICECHANGE if matches!(w as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+            unsafe { SetTimer(window, RECONNECT_TIMER, 400, None) };
+            1
+        }
+        WM_TIMER if w == RECONNECT_TIMER => {
+            unsafe { KillTimer(window, RECONNECT_TIMER) };
+            update(window, |app| {
+                if let Some(runtime) = &app.runtime {
+                    runtime.reconnect();
+                }
+            });
+            0
+        }
+        WM_CLOSE => {
+            if !update(window, |app| {
+                if app.tray {
+                    unsafe { ShowWindow(window, SW_HIDE) };
+                } else {
+                    unsafe { PostMessageW(window, EXIT, 0, 0) };
+                }
+            }) {
+                return unsafe { DefWindowProcW(window, message, w, l) };
+            }
+            0
+        }
+        EXIT => {
+            unsafe { DestroyWindow(window) };
+            0
+        }
+        SHOW => {
+            update(window, |app| app.show());
+            0
+        }
+        TRAY => {
+            if l as u32 == WM_LBUTTONUP || l as u32 == WM_LBUTTONDBLCLK {
+                update(window, |app| app.show());
+            } else if l as u32 == WM_RBUTTONUP {
+                let mut command = 0;
+                update(window, |app| {
+                    command = dialogs::menu(
+                        app.window,
+                        [(1, "Open KeyWeft".into()), (2, "Exit KeyWeft".into())],
+                    );
+                    if command == 1 {
+                        app.show();
+                    }
+                });
+                if command == 2 {
+                    unsafe { DestroyWindow(window) };
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            update(window, |app| app.shutdown());
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => {
+            let mut handled = false;
+            update(window, |app| {
+                if message == app.taskbar_message && message != 0 {
+                    app.tray = app.add_tray();
+                    handled = true;
+                }
+            });
+            if handled {
+                0
+            } else {
+                unsafe { DefWindowProcW(window, message, w, l) }
+            }
+        }
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    let path = std::env::current_exe()?.with_file_name("KeyWeft.json");
+    let legacy = path.with_file_name("OpenKeyboard.json");
+    if !path.exists() && legacy.exists() {
+        Config::restore(&legacy)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut target) => {
+                use std::io::Write;
+                let result = std::fs::read(&legacy)
+                    .and_then(|bytes| target.write_all(&bytes))
+                    .and_then(|()| target.sync_all());
+                drop(target);
+                if let Err(error) = result {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+    }
+    unsafe {
+        let lock = CreateMutexW(std::ptr::null(), 0, wide("Local\\KeyWeft.024e").as_ptr());
+        if lock.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let window = FindWindowW(wide(CLASS).as_ptr(), std::ptr::null());
+            if !window.is_null() {
+                PostMessageW(window, SHOW, 0, 0);
+            }
+            CloseHandle(lock);
+            return Ok(());
+        }
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let com = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
+        let result = message_loop(path);
+        if com >= 0 {
+            CoUninitialize();
+        }
+        CloseHandle(lock);
+        result
+    }
+}
+
+fn message_loop(path: PathBuf) -> io::Result<()> {
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let icon = view::app_icon().unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION));
+        let class = wide(CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: icon,
+            hIconSm: icon,
+            lpszClassName: class.as_ptr(),
+            ..WNDCLASSEXW::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut workarea = RECT::default();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut workarea as *mut RECT).cast(), 0);
+        let scale = GetDpiForSystem().max(96) as f32 / 96.;
+        let width = ((1180. * scale) as i32).min(workarea.right - workarea.left - 20);
+        let height = ((738. * scale) as i32).min(workarea.bottom - workarea.top - 10);
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("KeyWeft").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            workarea.left + (workarea.right - workarea.left - width) / 2,
+            workarea.top + (workarea.bottom - workarea.top - height) / 2,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if window.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        APP.with_borrow_mut(|app| *app = Some(App::new(window, path, icon, message)));
+        view::title_bar(window);
+        ShowWindow(window, SW_SHOW);
+        UpdateWindow(window);
+        let mut msg = MSG::default();
+        let result = loop {
+            let code = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if code == -1 {
+                break Err(io::Error::last_os_error());
+            }
+            if code == 0 {
+                break Ok(());
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.hwnd != window
+                && matches!(msg.wParam as u16, VK_RETURN | VK_ESCAPE)
+            {
+                let mut consumed = false;
+                update(window, |app| {
+                    if let Some(editor) = &app.editor
+                        && editor.control == msg.hwnd
+                    {
+                        let escape = msg.wParam as u16 == VK_ESCAPE;
+                        let multiline = matches!(editor.field, Field::Text);
+                        if escape || !multiline || GetKeyState(i32::from(VK_CONTROL)) < 0 {
+                            app.action(if escape {
+                                Action::CancelEdit
+                            } else {
+                                Action::SaveEdit
+                            });
+                            consumed = true;
+                        }
+                    }
+                });
+                if consumed {
+                    continue;
+                }
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        };
+        APP.with_borrow_mut(|app| {
+            app.take();
+        });
+        result
+    }
+}
