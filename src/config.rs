@@ -21,7 +21,7 @@ pub type Color = [u8; 3];
 pub const PALETTE_NAMES: &[&str] = &[
     "Window background",
     "Panels",
-    "Keyboard deck",
+    "Dialog backdrop",
     "Keycaps",
     "Key labels",
     "Buttons",
@@ -44,20 +44,20 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             colors: [
-                [16, 20, 25],
-                [24, 30, 37],
-                [12, 16, 21],
-                [40, 50, 61],
-                [236, 242, 249],
-                [34, 43, 53],
-                [52, 65, 78],
-                [115, 224, 206],
-                [13, 30, 33],
-                [238, 244, 249],
-                [161, 175, 190],
+                [13, 16, 20],
+                [20, 25, 32],
+                [10, 17, 24],
+                [20, 25, 32],
+                [244, 247, 251],
+                [23, 28, 35],
+                [53, 61, 72],
+                [75, 102, 184],
+                [255, 255, 255],
+                [244, 247, 251],
+                [184, 192, 202],
                 [255, 171, 146],
             ],
-            font: "Segoe UI".into(),
+            font: "Inter".into(),
         }
     }
 }

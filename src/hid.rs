@@ -198,6 +198,7 @@ impl Keyboard {
         )))
     }
 
+    #[cfg(test)]
     pub fn identify(&self) -> io::Result<(u8, u8)> {
         let reply = self.exchange(packet(0x3f, 0x00, 0x81, 2, &[]))?;
         Ok((reply[9], reply[10]))

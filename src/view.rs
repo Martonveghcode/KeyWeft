@@ -5,11 +5,14 @@ use crate::{
     ui::{Action, App, Field, Page},
     wide,
 };
-use std::ptr::null_mut;
+use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HANDLE, HWND, POINT, RECT},
     Graphics::{
-        Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DwmSetWindowAttribute,
+        },
         Gdi::*,
     },
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
@@ -17,7 +20,7 @@ use windows_sys::Win32::{
 
 const BG: usize = 0;
 const PANEL: usize = 1;
-const DECK: usize = 2;
+const MODAL: usize = 2;
 const KEY: usize = 3;
 const KEY_TEXT: usize = 4;
 const BUTTON: usize = 5;
@@ -60,15 +63,16 @@ impl BoxRect {
 
 #[derive(Clone, Copy)]
 enum Face {
-    Title,
     Section,
     Body,
     Small,
     Key,
+    Emphasis,
 }
 
 struct Canvas<'a> {
     dc: HDC,
+    blend: HDC,
     scale: f32,
     width: f32,
     height: f32,
@@ -85,6 +89,11 @@ pub fn scale(window: HWND) -> f32 {
 }
 
 pub fn font(family: &str, size: i32, weight: i32) -> HFONT {
+    let family = match (family, weight) {
+        ("Inter", 500) => "Inter Medium",
+        ("Inter", 600) => "Inter SemiBold",
+        _ => family,
+    };
     unsafe {
         CreateFontW(
             -size,
@@ -98,10 +107,50 @@ pub fn font(family: &str, size: i32, weight: i32) -> HFONT {
             DEFAULT_CHARSET.into(),
             OUT_DEFAULT_PRECIS.into(),
             CLIP_DEFAULT_PRECIS.into(),
-            CLEARTYPE_QUALITY.into(),
+            ANTIALIASED_QUALITY.into(),
             DEFAULT_PITCH.into(),
             wide(family).as_ptr(),
         )
+    }
+}
+
+pub struct InterFonts(Vec<HANDLE>);
+
+impl InterFonts {
+    pub fn load() -> io::Result<Self> {
+        let files: [&[u8]; 4] = [
+            include_bytes!("../assets/fonts/Inter-400.ttf"),
+            include_bytes!("../assets/fonts/Inter-500.ttf"),
+            include_bytes!("../assets/fonts/Inter-600.ttf"),
+            include_bytes!("../assets/fonts/Inter-700.ttf"),
+        ];
+        let mut fonts = Self(Vec::with_capacity(files.len()));
+        for bytes in files {
+            let mut count = 0;
+            let handle = unsafe {
+                AddFontMemResourceEx(
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    std::ptr::null(),
+                    &raw mut count,
+                )
+            };
+            if handle.is_null() {
+                return Err(io::Error::other(
+                    "Windows could not load the bundled Inter typeface",
+                ));
+            }
+            fonts.0.push(handle);
+        }
+        Ok(fonts)
+    }
+}
+
+impl Drop for InterFonts {
+    fn drop(&mut self) {
+        for &handle in &self.0 {
+            unsafe { RemoveFontMemResourceEx(handle) };
+        }
     }
 }
 
@@ -112,7 +161,7 @@ impl Canvas<'_> {
 
     fn surface(&self, r: BoxRect, fill: Color, outline: Color, radius: f32) {
         let r = r.px(self.scale);
-        let rounding = (radius * self.scale).round() as i32;
+        let rounding = (2. * radius * self.scale).round() as i32;
         unsafe {
             let old_pen = SelectObject(self.dc, GetStockObject(DC_PEN));
             let old_brush = SelectObject(self.dc, GetStockObject(DC_BRUSH));
@@ -130,12 +179,77 @@ impl Canvas<'_> {
         }
     }
 
-    fn fill(&self, r: BoxRect, color: Color) {
-        self.surface(r, color, color, 0.);
+    fn glass(&self, r: BoxRect, color: Color, opacity: u8, radius: f32) {
+        if self.blend.is_null() {
+            self.surface(r, color, color, radius);
+            return;
+        }
+        let r = r.px(self.scale);
+        let diameter = (2. * radius * self.scale).round() as i32;
+        unsafe {
+            let clip = if diameter > 0 {
+                CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, diameter, diameter)
+            } else {
+                CreateRectRgn(r.left, r.top, r.right, r.bottom)
+            };
+            if clip.is_null() {
+                return;
+            }
+            SetPixelV(self.blend, 0, 0, colorref(color));
+            SelectClipRgn(self.dc, clip);
+            GdiAlphaBlend(
+                self.dc,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                self.blend,
+                0,
+                0,
+                1,
+                1,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: opacity,
+                    AlphaFormat: 0,
+                },
+            );
+            SelectClipRgn(self.dc, null_mut());
+            DeleteObject(clip);
+        }
+    }
+
+    fn outline(&self, r: BoxRect, color: Color, radius: f32) {
+        let r = r.px(self.scale);
+        let diameter = (2. * radius * self.scale).round() as i32;
+        unsafe {
+            let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
+            let brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
+            SetDCPenColor(self.dc, colorref(color));
+            RoundRect(
+                self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
+            );
+            SelectObject(self.dc, pen);
+            SelectObject(self.dc, brush);
+        }
     }
 
     fn dot(&self, r: BoxRect, color: Color) {
         self.surface(r, color, color, r.2);
+    }
+
+    fn stroke<const N: usize>(&self, points: [(f32, f32); N], color: Color) {
+        let points = points.map(|(x, y)| POINT {
+            x: (x * self.scale).round() as i32,
+            y: (y * self.scale).round() as i32,
+        });
+        unsafe {
+            let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
+            SetDCPenColor(self.dc, colorref(color));
+            Polyline(self.dc, points.as_ptr(), points.len() as i32);
+            SelectObject(self.dc, pen);
+        }
     }
 
     fn text(&self, r: BoxRect, value: &str, face: Face, color: usize, align: u32) {
@@ -165,23 +279,31 @@ impl Canvas<'_> {
 
     fn button(&mut self, r: BoxRect, value: &str, action: Action, primary: bool) {
         let hover = self.hover == Some(action);
-        let fill = if primary {
-            self.swatch(ACCENT)
-        } else if hover {
-            mix(self.swatch(BUTTON), self.swatch(ACCENT), 14)
+        let focus = self.focus == Some(action);
+        if primary {
+            self.surface(r, self.swatch(ACCENT), self.swatch(ACCENT), 10.);
         } else {
-            self.swatch(BUTTON)
-        };
-        let outline = if primary || self.focus == Some(action) || hover {
-            self.swatch(ACCENT)
-        } else {
-            self.swatch(BORDER)
-        };
-        self.surface(r, fill, outline, 10.);
+            self.glass(r, self.swatch(BUTTON), 100, 10.);
+            if hover || focus {
+                self.glass(r, self.swatch(ACCENT), 33, 10.);
+            }
+            self.outline(
+                r,
+                if hover || focus {
+                    mix(self.swatch(BORDER), self.swatch(ACCENT), 59)
+                } else {
+                    self.swatch(BORDER)
+                },
+                10.,
+            );
+        }
+        if focus {
+            self.outline(r.inset(-2.), self.swatch(ACCENT), 12.);
+        }
         self.text(
             BoxRect(r.0 + 8., r.1, r.2 - 16., r.3),
             value,
-            Face::Body,
+            if primary { Face::Emphasis } else { Face::Body },
             if primary { ON_ACCENT } else { TEXT },
             DT_CENTER,
         );
@@ -192,7 +314,8 @@ impl Canvas<'_> {
     }
 
     fn card(&self, r: BoxRect) {
-        self.surface(r, self.swatch(PANEL), self.swatch(BORDER), 16.);
+        self.glass(BoxRect(r.0, r.1 + 6., r.2, r.3), [8, 11, 16], 54, 22.);
+        self.glass(r, self.swatch(PANEL), 236, 22.);
     }
 }
 
@@ -202,154 +325,355 @@ fn mix(base: Color, tint: Color, percent: u16) -> Color {
     })
 }
 
-pub fn paint(app: &mut App, window: HWND, dc: HDC) {
-    let mut rect = RECT::default();
-    let scale = scale(window);
-    unsafe {
-        GetClientRect(window, &mut rect);
-        if rect.right == 0 || rect.bottom == 0 {
-            return;
-        }
-        let memory = CreateCompatibleDC(dc);
-        if memory.is_null() {
-            return;
-        }
-        let bitmap = CreateCompatibleBitmap(dc, rect.right, rect.bottom);
-        if bitmap.is_null() {
-            DeleteDC(memory);
-            return;
-        }
-        let previous = SelectObject(memory, bitmap);
-        let fonts =
-            [(28., 650), (19., 620), (14., 520), (13., 400), (12., 620)].map(|(size, weight)| {
-                font(
-                    &app.config.theme.font,
-                    (size * scale).round() as i32,
-                    weight,
-                )
-            });
-        let mut painter = Canvas {
-            dc: memory,
-            scale,
-            width: rect.right as f32 / scale,
-            height: rect.bottom as f32 / scale,
-            theme: &app.config.theme,
-            fonts,
-            hits: Vec::new(),
-            hover: app.hover,
-            focus: app.keyboard_focus,
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+    pixels: *mut u32,
+}
+
+impl Surface {
+    fn new(reference: HDC, width: i32, height: i32) -> Option<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
         };
-        painter.fill(
-            BoxRect(0., 0., painter.width, painter.height),
-            painter.swatch(BG),
-        );
-        header(&mut painter, app);
-        match app.page {
-            Page::Keyboard => keyboard(&mut painter, app),
-            Page::Profiles => profiles(&mut painter, app),
-            Page::Appearance => appearance(&mut painter, app),
+        unsafe {
+            let dc = CreateCompatibleDC(reference);
+            if dc.is_null() {
+                return None;
+            }
+            let mut pixels = null_mut();
+            let bitmap =
+                CreateDIBSection(reference, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+            let original = if bitmap.is_null() {
+                null_mut()
+            } else {
+                SelectObject(dc, bitmap)
+            };
+            if original.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                dc,
+                bitmap,
+                original,
+                pixels: pixels.cast(),
+            })
         }
-        footer(&painter, app);
-        if let Some(editor) = &app.editor {
-            editor_overlay(&mut painter, editor.field, app);
-        }
-        app.hits = painter.hits;
-        BitBlt(dc, 0, 0, rect.right, rect.bottom, memory, 0, 0, SRCCOPY);
-        for font in fonts {
-            DeleteObject(font);
-        }
-        SelectObject(memory, previous);
-        DeleteObject(bitmap);
-        DeleteDC(memory);
     }
 }
 
-fn header(p: &mut Canvas<'_>, app: &App) {
-    p.surface(
-        BoxRect(MARGIN, 24., 44., 44.),
-        p.swatch(ACCENT),
-        p.swatch(ACCENT),
-        13.,
-    );
-    let x = MARGIN + 9.;
-    let glyph = p.swatch(ON_ACCENT);
-    for row in 0..3 {
-        for column in 0..4 {
-            p.surface(
-                BoxRect(x + column as f32 * 7., 35. + row as f32 * 7., 5., 5.),
-                glyph,
-                glyph,
-                2.,
-            );
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
         }
     }
-    p.left(
-        BoxRect(MARGIN + 57., 20., 350., 34.),
-        "KeyWeft",
-        Face::Title,
-        TEXT,
-    );
-    p.left(
-        BoxRect(MARGIN + 58., 56., 350., 18.),
-        "Razer BlackWidow V3",
-        Face::Small,
-        MUTED,
-    );
-    let status_width = 269.;
-    let status_x = p.width - MARGIN - status_width;
-    p.card(BoxRect(status_x, 23., status_width, 49.));
-    p.dot(
-        BoxRect(status_x + 14., 38., 8., 8.),
-        p.swatch(if app.connected { ACCENT } else { ALERT }),
-    );
-    p.left(
-        BoxRect(status_x + 32., 30., status_width - 44., 19.),
-        &app.hardware,
-        Face::Body,
-        TEXT,
-    );
-    p.left(
-        BoxRect(status_x + 32., 50., status_width - 44., 13.),
-        &app.firmware,
-        Face::Small,
-        MUTED,
-    );
-    p.fill(
-        BoxRect(MARGIN, 120., p.width - MARGIN * 2., 1.),
-        p.swatch(BORDER),
-    );
-    for (index, (page, label)) in [
-        (Page::Keyboard, "Keyboard"),
-        (Page::Profiles, "Profiles"),
-        (Page::Appearance, "Appearance"),
+}
+
+struct Layers {
+    size: (i32, i32, u32),
+    frame: Surface,
+    controls: Surface,
+    brush: Surface,
+}
+
+impl Layers {
+    fn new(reference: HDC, size: (i32, i32, u32)) -> Option<Self> {
+        let (width, height, _) = size;
+        Some(Self {
+            size,
+            frame: Surface::new(reference, width, height)?,
+            controls: Surface::new(reference, width, height)?,
+            brush: Surface::new(reference, 1, 1)?,
+        })
+    }
+
+    fn rebuild_controls(&mut self, app: &App, width: i32, height: i32, scale: f32) -> Vec<Hit> {
+        let count = width as usize * height as usize;
+        unsafe {
+            GdiFlush();
+            self.controls.pixels.write_bytes(0, count);
+            self.frame.pixels.write_bytes(255, count);
+        }
+        let fonts = create_fonts(app, scale);
+        let hits = draw_controls(
+            app,
+            self.controls.dc,
+            self.brush.dc,
+            width,
+            height,
+            scale,
+            fonts,
+        );
+        draw_controls(
+            app,
+            self.frame.dc,
+            self.brush.dc,
+            width,
+            height,
+            scale,
+            fonts,
+        );
+        unsafe {
+            for font in fonts {
+                DeleteObject(font);
+            }
+            GdiFlush();
+            let dark = std::slice::from_raw_parts_mut(self.controls.pixels, count);
+            let light = std::slice::from_raw_parts(self.frame.pixels, count);
+            // Recover alpha from the same controls drawn over black and white.
+            // The color over black is already premultiplied for GdiAlphaBlend.
+            for (dark, light) in dark.iter_mut().zip(light) {
+                let [b, g, r, _] = dark.to_le_bytes();
+                let [lb, lg, lr, _] = light.to_le_bytes();
+                let transparent = lb
+                    .saturating_sub(b)
+                    .min(lg.saturating_sub(g))
+                    .min(lr.saturating_sub(r));
+                *dark = u32::from_le_bytes([b, g, r, 255 - transparent]);
+            }
+        }
+        hits
+    }
+}
+
+#[derive(Default)]
+pub struct RenderCache(Option<Layers>);
+
+pub fn paint(app: &mut App, window: HWND, dc: HDC) {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(window, &mut rect) };
+    let (width, height) = (rect.right, rect.bottom);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let scale = scale(window);
+    let size = (width, height, scale.to_bits());
+    let mut drawing = std::mem::take(&mut app.drawing);
+    if drawing.0.as_ref().is_none_or(|layers| layers.size != size) {
+        drawing.0 = Layers::new(dc, size);
+        app.controls_dirty.set(true);
+    }
+    let base = app.config.theme.colors[BG];
+    if let Some(layers) = drawing.0.as_mut() {
+        if app.controls_dirty.replace(false) {
+            app.hits = layers.rebuild_controls(app, width, height, scale);
+        }
+        app.backdrop
+            .draw(layers.frame.dc, width, height, scale, base, app.animate);
+        unsafe {
+            GdiAlphaBlend(
+                layers.frame.dc,
+                0,
+                0,
+                width,
+                height,
+                layers.controls.dc,
+                0,
+                0,
+                width,
+                height,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+            BitBlt(dc, 0, 0, width, height, layers.frame.dc, 0, 0, SRCCOPY);
+        }
+    } else {
+        app.backdrop
+            .draw(dc, width, height, scale, base, app.animate);
+        let fonts = create_fonts(app, scale);
+        app.hits = draw_controls(app, dc, null_mut(), width, height, scale, fonts);
+        unsafe {
+            for font in fonts {
+                DeleteObject(font);
+            }
+        }
+    }
+    app.drawing = drawing;
+}
+
+fn create_fonts(app: &App, scale: f32) -> [HFONT; 5] {
+    [(19., 700), (14., 400), (12., 400), (13., 500), (14., 600)].map(|(size, weight)| {
+        font(
+            &app.config.theme.font,
+            (size * scale).round() as i32,
+            weight,
+        )
+    })
+}
+
+fn draw_controls(
+    app: &App,
+    dc: HDC,
+    blend: HDC,
+    width: i32,
+    height: i32,
+    scale: f32,
+    fonts: [HFONT; 5],
+) -> Vec<Hit> {
+    let mut painter = Canvas {
+        dc,
+        blend,
+        scale,
+        width: width as f32 / scale,
+        height: height as f32 / scale,
+        theme: &app.config.theme,
+        fonts,
+        hits: Vec::new(),
+        hover: app.hover,
+        focus: app.keyboard_focus,
+    };
+    header(&mut painter, app);
+    match app.page {
+        Page::Keyboard => keyboard(&mut painter, app),
+        Page::Settings => settings(&mut painter, app),
+    }
+    footer(&painter, app);
+    if let Some(editor) = &app.editor {
+        editor_overlay(&mut painter, editor.field, app);
+    }
+    window_controls(&mut painter);
+    painter.hits
+}
+
+fn navigation_bounds(width: f32) -> BoxRect {
+    BoxRect((width - 246.) / 2., 22., 246., 54.)
+}
+
+fn control_bounds(width: f32) -> BoxRect {
+    BoxRect(width - 102., 21., 78., 32.)
+}
+
+pub fn drag_area(window: HWND, client_width: i32, point: POINT) -> bool {
+    let scale = scale(window);
+    let width = client_width as f32 / scale;
+    if point.y < 0 || point.y >= (78. * scale).round() as i32 {
+        return false;
+    }
+    ![navigation_bounds(width), control_bounds(width)]
+        .into_iter()
+        .any(|area| {
+            let area = area.px(scale);
+            point.x >= area.left
+                && point.x < area.right
+                && point.y >= area.top
+                && point.y < area.bottom
+        })
+}
+
+fn window_controls(p: &mut Canvas<'_>) {
+    let bounds = control_bounds(p.width);
+    for (index, (action, fill, glyph)) in [
+        (Action::ExpandWindow, [40, 200, 64], [12, 72, 23]),
+        (Action::MinimizeWindow, [254, 188, 46], [93, 59, 9]),
+        (Action::CloseWindow, [255, 95, 87], [98, 21, 21]),
     ]
     .into_iter()
     .enumerate()
     {
+        let r = BoxRect(bounds.0 + index as f32 * 26., bounds.1, 26., bounds.3);
+        let (x, y) = (r.0 + r.2 / 2., r.1 + r.3 / 2.);
+        let dot = BoxRect(x - 7., y - 7., 14., 14.);
+        p.dot(BoxRect(dot.0, dot.1 + 1., dot.2, dot.3), [20, 22, 28]);
+        let focused = p.focus == Some(action);
+        let hovered = p.hover == Some(action);
+        p.dot(
+            dot,
+            if hovered {
+                mix(fill, [255; 3], 23)
+            } else {
+                fill
+            },
+        );
+        if focused {
+            p.outline(dot.inset(-3.), p.swatch(TEXT), 10.);
+        }
+        match action {
+            Action::ExpandWindow => {
+                p.stroke([(x - 3., y + 3.), (x + 3., y - 3.)], glyph);
+                p.stroke(
+                    [(x + 0.5, y - 3.), (x + 3., y - 3.), (x + 3., y - 0.5)],
+                    glyph,
+                );
+                p.stroke(
+                    [(x - 3., y + 0.5), (x - 3., y + 3.), (x - 0.5, y + 3.)],
+                    glyph,
+                );
+            }
+            Action::MinimizeWindow => p.stroke([(x - 3.5, y), (x + 3.5, y)], glyph),
+            Action::CloseWindow => {
+                p.stroke([(x - 3., y - 3.), (x + 3., y + 3.)], glyph);
+                p.stroke([(x - 3., y + 3.), (x + 3., y - 3.)], glyph);
+            }
+            _ => (),
+        }
+        p.hits.push(Hit {
+            rect: r.px(p.scale),
+            action,
+        });
+    }
+}
+
+fn header(p: &mut Canvas<'_>, app: &App) {
+    let nav = navigation_bounds(p.width);
+    p.glass(
+        BoxRect(nav.0, nav.1 + 6., nav.2, nav.3),
+        [5, 7, 10],
+        60,
+        22.,
+    );
+    p.glass(nav, [17, 21, 27], 214, 22.);
+    p.outline(nav, p.swatch(BORDER), 22.);
+    for (index, (page, label)) in [(Page::Keyboard, "Keyboard"), (Page::Settings, "Settings")]
+        .into_iter()
+        .enumerate()
+    {
         let action = Action::Page(page);
-        let r = BoxRect(MARGIN + index as f32 * 116., 85., 108., 36.);
+        let r = BoxRect(nav.0 + 8. + index as f32 * 116., nav.1 + 8., 114., 38.);
         let active = app.page == page;
-        if active || p.hover == Some(action) || p.focus == Some(action) {
-            let fill = mix(
-                p.swatch(PANEL),
-                p.swatch(ACCENT),
-                if active { 9 } else { 5 },
+        let focus = p.focus == Some(action);
+        let hover = p.hover == Some(action);
+        if active {
+            p.glass(BoxRect(r.0, r.1 + 3., r.2, r.3), p.swatch(ACCENT), 22, 11.);
+        }
+        if active || hover || focus {
+            p.glass(r, p.swatch(ACCENT), 33, 10.);
+            p.outline(
+                r,
+                mix(
+                    p.swatch(PANEL),
+                    p.swatch(ACCENT),
+                    if focus { 80 } else { 41 },
+                ),
+                10.,
             );
-            p.surface(r, fill, fill, 8.);
         }
         p.text(
             r,
             label,
             Face::Body,
-            if active { ACCENT } else { MUTED },
+            if active || focus { TEXT } else { MUTED },
             DT_CENTER,
         );
-        if active || p.focus == Some(action) {
-            p.fill(
-                BoxRect(r.0 + 12., r.1 + r.3 - 2., r.2 - 24., 2.),
-                p.swatch(ACCENT),
-            );
-        }
         p.hits.push(Hit {
             rect: r.px(p.scale),
             action,
@@ -361,19 +685,19 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
     let profile = app.config.active();
     let right = p.width - MARGIN;
     p.left(
-        BoxRect(MARGIN, 142., 66., 37.),
+        BoxRect(MARGIN, 97., 66., 37.),
         "Profile",
         Face::Small,
         MUTED,
     );
     p.button(
-        BoxRect(MARGIN + 62., 142., 231., 37.),
+        BoxRect(MARGIN + 62., 97., 231., 37.),
         &format!("{}  ▾", profile.name),
         Action::SelectProfile,
         false,
     );
     p.button(
-        BoxRect(MARGIN + 303., 142., 128., 37.),
+        BoxRect(MARGIN + 303., 97., 128., 37.),
         if app.shifted {
             "Hypershift ▪"
         } else {
@@ -382,35 +706,18 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         Action::ToggleHypershift,
         app.shifted,
     );
-    let hold_key = match profile.hypershift.trigger {
-        Some(0x11d) => "Right Ctrl",
-        Some(29) => "Left Ctrl",
-        Some(scan) => KEYS
-            .iter()
-            .find(|key| key.scan == scan)
-            .map_or("", |key| key.label),
-        None => "Off",
-    };
     p.button(
-        BoxRect(MARGIN + 439., 142., 142., 37.),
-        &format!("Hold: {hold_key} ▾"),
-        Action::HypershiftKey,
-        false,
-    );
-    p.button(
-        BoxRect(right - 203., 142., 203., 37.),
+        BoxRect(right - 203., 97., 203., 37.),
         &format!("Layer brightness  {}%", profile.brightness(app.shifted)),
         Action::ProfileBrightness,
         false,
     );
 
-    let top = 195.;
-    let unit = ((p.width - MARGIN * 2. - 44.) / BOARD_WIDTH)
+    let top = 159.;
+    let unit = ((p.width - MARGIN * 2. - 16.) / BOARD_WIDTH)
         .min((p.height - top - 165.) / 6.96)
         .max(17.);
     let deck_height = unit * 6.96 + 22.;
-    let deck = BoxRect(MARGIN, top, p.width - MARGIN * 2., deck_height);
-    p.surface(deck, p.swatch(DECK), p.swatch(BORDER), 20.);
     let origin = (p.width - unit * BOARD_WIDTH) / 2.;
     for (index, key) in KEYS.iter().enumerate() {
         let row_gap = if key.y >= 1. { 0.27 } else { 0. };
@@ -426,13 +733,13 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         let base = p.swatch(KEY);
         let fill = light
             .filter(|rgb| *rgb != [0, 0, 0])
-            .map_or(base, |rgb| mix(base, rgb, 22));
+            .map_or(base, |rgb| mix(base, rgb, 19));
         let action = Action::SelectKey(index);
         let border = if app.selected == index || p.focus == Some(action) || p.hover == Some(action)
         {
             p.swatch(ACCENT)
         } else {
-            p.swatch(BORDER)
+            fill
         };
         if key.scan == 28 {
             let upper = BoxRect(
@@ -441,13 +748,25 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
                 unit - 4.,
                 unit - 4.,
             );
-            p.surface(upper, fill, border, 9.);
+            p.surface(
+                BoxRect(upper.0, upper.1 + 3., upper.2, upper.3),
+                [12, 16, 22],
+                [12, 16, 22],
+                8.,
+            );
+            p.surface(upper, fill, border, 8.);
             p.hits.push(Hit {
                 rect: upper.px(p.scale),
                 action,
             });
         }
-        p.surface(r, fill, border, 9.);
+        p.surface(
+            BoxRect(r.0, r.1 + 3., r.2, r.3),
+            [12, 16, 22],
+            [12, 16, 22],
+            8.,
+        );
+        p.surface(r, fill, border, 8.);
         let name = if key.scan == 28 {
             "↵"
         } else if key.scan == 14 && unit < 40. {
@@ -481,17 +800,17 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         });
     }
     let y = top + deck_height + 13.;
-    p.card(BoxRect(MARGIN, y, p.width - MARGIN * 2., 86.));
+    p.card(BoxRect(MARGIN, y, p.width - MARGIN * 2., 68.));
     let key = app.key();
     let light = profile.light(key.led, app.shifted);
     p.left(
-        BoxRect(MARGIN + 15., y + 13., 112., 25.),
+        BoxRect(MARGIN + 15., y + 8., 112., 25.),
         key.label,
         Face::Section,
         TEXT,
     );
     p.left(
-        BoxRect(MARGIN + 15., y + 43., 106., 25.),
+        BoxRect(MARGIN + 15., y + 33., 106., 25.),
         if app.shifted {
             "Hypershift layer"
         } else {
@@ -501,18 +820,8 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         MUTED,
     );
     let lighting_x = MARGIN + 133.;
-    p.fill(
-        BoxRect(lighting_x - 12., y + 14., 1., 58.),
-        p.swatch(BORDER),
-    );
-    p.left(
-        BoxRect(lighting_x, y + 10., 230., 23.),
-        "Lighting",
-        Face::Small,
-        MUTED,
-    );
     p.button(
-        BoxRect(lighting_x, y + 35., 125., 37.),
+        BoxRect(lighting_x, y + 15., 125., 37.),
         &light.map_or_else(
             || "Set color".into(),
             |l| format!("#{:02X}{:02X}{:02X}", l.color[0], l.color[1], l.color[2]),
@@ -521,23 +830,13 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         false,
     );
     p.button(
-        BoxRect(lighting_x + 132., y + 35., 103., 37.),
+        BoxRect(lighting_x + 132., y + 15., 103., 37.),
         &format!("{}%  light", light.map_or(100, |l| l.brightness)),
         Action::SetLightBrightness,
         false,
     );
     let assignment_x = lighting_x + 264.;
-    p.fill(
-        BoxRect(assignment_x - 13., y + 14., 1., 58.),
-        p.swatch(BORDER),
-    );
     let details_width = (right - assignment_x - 166.).max(40.);
-    p.left(
-        BoxRect(assignment_x, y + 10., details_width, 23.),
-        "Assignment",
-        Face::Small,
-        MUTED,
-    );
     let binding = profile.bindings(app.shifted).get(&key.scan);
     let hold = profile.hypershift.hold_key() == Some(key.scan);
     let details = if key.scan == 0 {
@@ -555,14 +854,14 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         "Default key behavior".into()
     };
     p.left(
-        BoxRect(assignment_x, y + 35., details_width, 37.),
+        BoxRect(assignment_x, y + 15., details_width, 37.),
         &details,
         Face::Body,
         TEXT,
     );
     if key.scan != 0 && !hold {
         p.button(
-            BoxRect(right - 151., y + 35., 134., 37.),
+            BoxRect(right - 151., y + 15., 134., 37.),
             if binding.is_some() {
                 "Edit assignment"
             } else {
@@ -574,57 +873,85 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
     }
 }
 
-fn profiles(p: &mut Canvas<'_>, app: &App) {
-    let x = MARGIN;
+fn settings(p: &mut Canvas<'_>, app: &App) {
     let width = p.width - 2. * MARGIN;
-    let right = x + width;
-    p.card(BoxRect(x, 143., width, 115.));
+    let left = (width * 0.42).min(442.);
+    profiles(p, app, MARGIN, left);
+    appearance(p, app, MARGIN + left + 18., width - left - 18.);
+}
+
+fn profiles(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
+    let inner = x + 17.;
+    let right = x + width - 17.;
+    let half = (right - inner - 8.) / 2.;
+    p.card(BoxRect(x, 101., width, 105.));
     p.left(
-        BoxRect(x + 19., 156., 300., 26.),
-        "Keyboard profiles",
+        BoxRect(inner, 110., 130., 24.),
+        "Profiles",
         Face::Section,
         TEXT,
     );
-    p.left(
-        BoxRect(x + 20., 188., width - 58., 20.),
-        &format!(
-            "{} saved · Changes save automatically",
-            app.config.profiles.len()
-        ),
-        Face::Small,
-        MUTED,
-    );
     p.button(
-        BoxRect(x + 20., 214., 265., 33.),
+        BoxRect(inner, 137., right - inner, 28.),
         &format!("{}  ▾", app.config.active().name),
         Action::SelectProfile,
         false,
     );
     p.button(
-        BoxRect(right - 236., 203., 99., 39.),
+        BoxRect(inner, 171., half, 26.),
         "Rename",
         Action::Rename,
         false,
     );
     p.button(
-        BoxRect(right - 128., 203., 108., 39.),
+        BoxRect(right - half, 171., half, 26.),
         "New profile",
         Action::New,
         true,
     );
 
-    p.card(BoxRect(x, 274., width, 158.));
+    p.card(BoxRect(x, 218., width, 82.));
     p.left(
-        BoxRect(x + 19., 287., 270., 28.),
+        BoxRect(inner, 226., 125., 25.),
+        "Hypershift",
+        Face::Section,
+        TEXT,
+    );
+    let hold_key = match app.config.active().hypershift.trigger {
+        Some(0x11d) => "Right Ctrl",
+        Some(29) => "Left Ctrl",
+        Some(scan) => KEYS
+            .iter()
+            .find(|key| key.scan == scan)
+            .map_or("", |key| key.label),
+        None => "Off",
+    };
+
+    p.button(
+        BoxRect(right - 138., 225., 138., 29.),
+        &format!("{hold_key}  ▾"),
+        Action::HypershiftKey,
+        false,
+    );
+    p.left(
+        BoxRect(inner, 260., right - inner, 27.),
+        "Select a key on the Keyboard tab to assign it here.",
+        Face::Small,
+        MUTED,
+    );
+
+    p.card(BoxRect(x, 312., width, 116.));
+    p.left(
+        BoxRect(inner, 320., 120., 25.),
         "Backups",
         Face::Section,
         TEXT,
     );
-    p.left(
-        BoxRect(x + 20., 320., 400., 20.),
-        "Automatic backup folder",
-        Face::Body,
-        TEXT,
+    p.button(
+        BoxRect(right - 133., 321., 133., 28.),
+        "Choose folder",
+        Action::BackupFolder,
+        false,
     );
     let folder = app
         .config
@@ -632,96 +959,84 @@ fn profiles(p: &mut Canvas<'_>, app: &App) {
         .as_ref()
         .map(|path| path.to_string_lossy());
     p.left(
-        BoxRect(x + 20., 343., width - 185., 22.),
+        BoxRect(inner, 353., right - inner, 23.),
         folder
             .as_deref()
-            .unwrap_or("Choose a folder for a complete snapshot after each saved change."),
+            .unwrap_or("Choose a folder for automatic backups."),
         Face::Small,
         MUTED,
     );
     p.button(
-        BoxRect(right - 151., 324., 131., 38.),
-        "Choose folder",
-        Action::BackupFolder,
-        false,
-    );
-    p.fill(BoxRect(x + 20., 373., width - 40., 1.), p.swatch(BORDER));
-    p.button(
-        BoxRect(x + 20., 386., 154., 33.),
+        BoxRect(inner, 384., half, 29.),
         "Back up now",
         Action::Backup,
         false,
     );
     p.button(
-        BoxRect(x + 182., 386., 154., 33.),
+        BoxRect(right - half, 384., half, 29.),
         "Restore backup",
         Action::Restore,
         false,
     );
 
-    p.card(BoxRect(x, 448., width, 123.));
+    p.card(BoxRect(x, 440., width, 81.));
     p.left(
-        BoxRect(x + 19., 461., 400., 28.),
+        BoxRect(inner, 448., 180., 25.),
         "Razer imports",
         Face::Section,
         TEXT,
     );
-    p.left(BoxRect(x + 20., 495., width - 45., 20.), "Import Synapse 4 assignments as a profile, or add Chroma Studio static colors to the active profile.", Face::Small, MUTED);
     p.button(
-        BoxRect(x + 20., 526., 183., 32.),
+        BoxRect(inner, 478., half, 29.),
         "Import Synapse 4",
         Action::Synapse,
         false,
     );
     p.button(
-        BoxRect(x + 211., 526., 183., 32.),
-        "Import Chroma lighting",
+        BoxRect(right - half, 478., half, 29.),
+        "Import Chroma",
         Action::Chroma,
         false,
     );
 }
 
-fn appearance(p: &mut Canvas<'_>, app: &App) {
-    let width = p.width - MARGIN * 2.;
+fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
+    p.card(BoxRect(x, 101., width, 420.));
+    let left = x + 17.;
+    let right = x + width - 17.;
     p.left(
-        BoxRect(MARGIN, 146., 340., 31.),
-        "Interface colors",
+        BoxRect(left, 109., 180., 28.),
+        "Appearance",
         Face::Section,
         TEXT,
     );
     p.button(
-        BoxRect(p.width - MARGIN - 130., 143., 130., 36.),
+        BoxRect(right - 133., 110., 133., 29.),
         "Restore defaults",
         Action::ResetTheme,
         false,
     );
-    let cell = (width - 24.) / 3.;
+    let cell = (right - left - 9.) / 2.;
     for (i, label) in PALETTE_NAMES.iter().enumerate() {
-        let x = MARGIN + (i % 3) as f32 * (cell + 12.);
-        let y = 193. + (i / 3) as f32 * 73.;
-        let r = BoxRect(x, y, cell, 61.);
+        let x = left + (i % 2) as f32 * (cell + 9.);
+        let y = 149. + (i / 2) as f32 * 51.;
+        let r = BoxRect(x, y, cell, 45.);
         let action = Action::ThemeColor(i);
-        let border = if p.hover == Some(action) || p.focus == Some(action) {
-            ACCENT
-        } else {
-            BORDER
-        };
-        p.surface(r, p.swatch(PANEL), p.swatch(border), 13.);
+        let highlight = p.hover == Some(action) || p.focus == Some(action);
+        if highlight {
+            p.glass(r, p.swatch(ACCENT), 33, 10.);
+            p.outline(r, p.swatch(ACCENT), 10.);
+        }
         let rgb = p.swatch(i);
-        p.surface(
-            BoxRect(x + 12., y + 12., 36., 36.),
-            rgb,
-            p.swatch(BORDER),
-            8.,
-        );
+        p.surface(BoxRect(x + 5., y + 7., 30., 30.), rgb, p.swatch(BORDER), 7.);
         p.left(
-            BoxRect(x + 58., y + 7., cell - 68., 24.),
+            BoxRect(x + 43., y + 2., cell - 46., 23.),
             label,
             Face::Body,
             TEXT,
         );
         p.left(
-            BoxRect(x + 58., y + 32., cell - 68., 21.),
+            BoxRect(x + 43., y + 23., cell - 46., 18.),
             &format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
             Face::Small,
             MUTED,
@@ -731,21 +1046,20 @@ fn appearance(p: &mut Canvas<'_>, app: &App) {
             action,
         });
     }
-    p.card(BoxRect(MARGIN, 497., width, 69.));
     p.left(
-        BoxRect(MARGIN + 17., 506., 260., 24.),
+        BoxRect(left, 456., 160., 22.),
         "Interface font",
         Face::Body,
         TEXT,
     );
     p.left(
-        BoxRect(MARGIN + 17., 534., width - 160., 21.),
+        BoxRect(left, 480., right - left - 120., 22.),
         &app.config.theme.font,
         Face::Small,
         MUTED,
     );
     p.button(
-        BoxRect(MARGIN + width - 123., 514., 105., 37.),
+        BoxRect(right - 106., 464., 106., 32.),
         "Change font",
         Action::Font,
         false,
@@ -753,23 +1067,13 @@ fn appearance(p: &mut Canvas<'_>, app: &App) {
 }
 
 fn footer(p: &Canvas<'_>, app: &App) {
+    if app.notice.is_empty() {
+        return;
+    }
     let y = p.height - 37.;
-    p.fill(
-        BoxRect(MARGIN, y, p.width - MARGIN * 2., 1.),
-        p.swatch(BORDER),
-    );
-    let message = if app.notice.is_empty() {
-        if app.config.backup_folder.is_some() {
-            "Changes saved with automatic backups"
-        } else {
-            "Changes saved locally"
-        }
-    } else {
-        &app.notice
-    };
     p.left(
         BoxRect(MARGIN, y + 4., p.width - MARGIN * 2., 28.),
-        message,
+        &app.notice,
         Face::Small,
         if app.error { ALERT } else { MUTED },
     );
@@ -811,12 +1115,10 @@ pub fn editor_input(window: HWND, field: Field) -> RECT {
 
 fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
     p.hits.clear();
-    p.fill(
-        BoxRect(0., 0., p.width, p.height),
-        mix(p.swatch(BG), p.swatch(DECK), 72),
-    );
+    p.glass(BoxRect(0., 0., p.width, p.height), p.swatch(MODAL), 170, 0.);
     let panel = editor_box(p.width, p.height, field);
-    p.surface(panel, p.swatch(PANEL), p.swatch(ACCENT), 18.);
+    p.card(panel);
+    p.outline(panel, p.swatch(BORDER), 22.);
     p.left(
         BoxRect(panel.0 + 19., panel.1 + 13., panel.2 - 38., 29.),
         field.title(),
@@ -855,15 +1157,22 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
     );
 }
 
-pub fn title_bar(window: HWND) {
+pub fn set_window_appearance(window: HWND) {
     let dark = 1i32;
+    let no_border = DWMWA_COLOR_NONE;
     unsafe {
         DwmSetWindowAttribute(
             window,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             (&dark as *const i32).cast(),
             4,
-        )
+        );
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            (&no_border as *const u32).cast(),
+            4,
+        );
     };
 }
 
@@ -880,7 +1189,7 @@ pub fn app_icon() -> Option<HICON> {
                 && (y - 9) % 5 < 3
                 && (7..=25).contains(&x)
                 && (x - 7) % 5 < 3;
-            pixels[y * 32 + x] = if key { 0xff102b31 } else { 0xff73e0ce };
+            pixels[y * 32 + x] = if key { 0xff141920 } else { 0xff4b66b8 };
             mask[y * 4 + x / 8] &= !(0x80 >> (x % 8));
         }
     }

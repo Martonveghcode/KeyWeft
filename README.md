@@ -7,12 +7,12 @@ A portable, offline Windows controller for the wired Razer BlackWidow V3 (USB 15
 Launch `KeyWeft.exe` from a writable folder on 64-bit Windows 10 or 11. The app creates `KeyWeft.json` alongside the executable on the first saved change. Keep that file with the executable when moving your profiles.
 
 - Select a key on the **Keyboard** tab to set its RGB color, brightness, and assignment. A key can open a website, launch an executable, open a file through its registered Windows app, or insert text.
-- Use the **Standard / Hypershift** toggle to edit the second layer. In another app, hold **Right Ctrl** to activate the configured Hypershift colors, brightness, and assignments for the active profile. Release it to return to Standard. Unchanged keys inherit their Standard settings. To change the hold key, select a key on the keyboard layout and use the **Hold** menu.
-- On **Profiles**, create, rename, and switch profiles. Changes save automatically. Closing the window keeps the current assignments active in the tray. Use **Exit KeyWeft** in the tray menu to quit.
+- Use the **Standard / Hypershift** toggle to edit the second layer. In another app, hold **Right Ctrl** to activate the configured Hypershift colors, brightness, and assignments for the active profile. Release it to return to Standard. Unchanged keys inherit their Standard settings. To change the hold key, select a key on the **Keyboard** tab, then open the **Hypershift** menu in **Settings**.
+- In **Settings**, create, rename, and switch profiles. Changes save automatically. Closing the window keeps the current assignments active in the tray. Use **Exit KeyWeft** in the tray menu to quit.
 - **Back up now** exports all profiles and interface settings. **Restore backup** restores them from an KeyWeft JSON file. After you choose an automatic backup folder, each saved change writes a fresh, complete snapshot with a UTC timestamp. A save is rejected if its automatic backup cannot be written.
 - **Import Synapse 4** opens a `.synapse4` keyboard export. It creates profiles with supported Standard and Hypershift assignments and saved brightness. Select the imported profile to activate its assignments.
 - **Import Chroma lighting** reads static per-key colors from a `.ChromaEffects` export and applies them to the layer currently selected in the editor. Select the intended profile and layer before importing.
-- **Appearance** controls the background, panels, keyboard deck, keycaps and labels, buttons, borders, accent, text, alert colors, and interface font. Windows system dialogs and menus use the Windows theme.
+- Under **Appearance** in **Settings**, customize the background, panels, dialog backdrop, keycaps and labels, buttons, borders, accent, text, alert colors, and interface font. Windows system dialogs and menus use the Windows theme.
 
 ## Hardware and Windows behavior
 
@@ -40,5 +40,5 @@ cargo test --locked connected_keyboard -- --ignored --nocapture
 
 The report format and the HID collection for 1532:024E follow the published implementations. [OpenRazer keyboard driver](https://github.com/openrazer/openrazer/blob/master/driver/razerkbd_driver.c) · [OpenRazer report encoders](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c) · [OpenRGB device detector](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/RazerController/RazerControllerDetect.cpp)
 
-KeyWeft is available under GPL-2.0-or-later. See [LICENSE](LICENSE).
+KeyWeft is available under GPL-2.0-or-later. See [LICENSE](LICENSE). The bundled Inter typeface is available under the [SIL Open Font License](assets/fonts/OFL-Inter.txt).
 

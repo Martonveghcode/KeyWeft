@@ -1,6 +1,7 @@
 mod actions;
 
 use crate::{
+    backdrop::{Backdrop, FrameClock},
     config::Config,
     dialogs,
     layout::{KEYS, Key},
@@ -8,7 +9,13 @@ use crate::{
     view::{self, Hit},
     wide,
 };
-use std::{cell::RefCell, io, mem::size_of, path::PathBuf, ptr::null_mut};
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    mem::size_of,
+    path::PathBuf,
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
     Devices::HumanInterfaceDevice::HidD_GetHidGuid,
     Foundation::*,
@@ -18,13 +25,17 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         Threading::CreateMutexW,
     },
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 const CLASS: &str = "KeyWeft.MainWindow";
 const TRAY: u32 = WM_APP + 1;
 const SHOW: u32 = WM_APP + 3;
 const EXIT: u32 = WM_APP + 4;
+const REFRESH_ANIMATION: u32 = WM_APP + 5;
 const RECONNECT_TIMER: usize = 1;
 
 thread_local! {
@@ -34,13 +45,15 @@ thread_local! {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Keyboard,
-    Profiles,
-    Appearance,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Page(Page),
+    ExpandWindow,
+    MinimizeWindow,
+    CloseWindow,
     SelectKey(usize),
     SelectProfile,
     ToggleHypershift,
@@ -93,7 +106,7 @@ impl Field {
             Self::KeyBrightness | Self::ProfileBrightness => "Enter a whole number from 0 to 100.",
             Self::Website => "Enter a full http:// or https:// address.",
             Self::Text => "Enter the text to insert into the focused application.",
-            Self::Font => "Enter an installed font family, such as Segoe UI.",
+            Self::Font => "Enter a font family, such as Inter or Segoe UI.",
         }
     }
 }
@@ -115,9 +128,11 @@ pub struct App {
     pub shifted: bool,
     pub editor: Option<Editor>,
     runtime: Option<Runtime>,
-    pub hardware: String,
-    pub connected: bool,
-    pub firmware: String,
+    pub backdrop: Backdrop,
+    pub animate: bool,
+    frame_clock: Option<FrameClock>,
+    pub drawing: view::RenderCache,
+    pub controls_dirty: Cell<bool>,
     pub notice: String,
     pub error: bool,
     pub hits: Vec<Hit>,
@@ -175,9 +190,11 @@ impl App {
             shifted: false,
             editor: None,
             runtime,
-            hardware: "Looking for keyboard".into(),
-            connected: false,
-            firmware: String::new(),
+            backdrop: Backdrop::default(),
+            animate: false,
+            frame_clock: FrameClock::new(window),
+            drawing: view::RenderCache::default(),
+            controls_dirty: Cell::new(true),
             notice,
             error,
             hits: Vec::new(),
@@ -242,26 +259,16 @@ impl App {
             match status {
                 Status::Hardware {
                     connected,
-                    firmware,
                     lighting,
                 } => {
-                    self.connected = connected;
-                    self.firmware = firmware.map_or_else(
-                        || "USB".into(),
-                        |(major, minor)| format!("USB · firmware {major}.{minor}"),
-                    );
-                    self.hardware = match lighting {
-                        Ok(true) => "Lighting applied".into(),
-                        Ok(false) => "Keyboard connected".into(),
-                        Err(error) => {
-                            self.set_notice(error, true);
-                            if connected {
-                                "Lighting update failed".into()
-                            } else {
-                                "Keyboard unavailable".into()
-                            }
-                        }
-                    };
+                    if let Err(error) = lighting {
+                        let context = if connected {
+                            "Lighting update failed"
+                        } else {
+                            "Keyboard unavailable"
+                        };
+                        self.set_notice(format!("{context}. {error}"), true);
+                    }
                 }
                 Status::AssignmentError(error) => self.set_notice(error, true),
             }
@@ -302,6 +309,7 @@ impl App {
     }
 
     fn invalidate(&self) {
+        self.controls_dirty.set(true);
         unsafe { InvalidateRect(self.window, std::ptr::null(), 0) };
     }
 
@@ -343,8 +351,95 @@ fn hit(app: &App, param: LPARAM) -> Option<Action> {
         .map(|hit| hit.action)
 }
 
+fn frame_hit(window: HWND, param: LPARAM) -> LRESULT {
+    let mut point = POINT {
+        x: param as i16 as i32,
+        y: (param >> 16) as i16 as i32,
+    };
+    let mut client = RECT::default();
+    unsafe {
+        ScreenToClient(window, &mut point);
+        GetClientRect(window, &mut client);
+        if IsZoomed(window) == 0 {
+            let dpi = GetDpiForWindow(window).max(96);
+            let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            let width = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding;
+            let height = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding;
+            let x = if point.x < width {
+                HTLEFT
+            } else if point.x >= client.right - width {
+                HTRIGHT
+            } else {
+                HTCLIENT
+            };
+            let y = if point.y < height {
+                HTTOP
+            } else if point.y >= client.bottom - height {
+                HTBOTTOM
+            } else {
+                HTCLIENT
+            };
+            let edge = match (x, y) {
+                (HTLEFT, HTTOP) => HTTOPLEFT,
+                (HTRIGHT, HTTOP) => HTTOPRIGHT,
+                (HTLEFT, HTBOTTOM) => HTBOTTOMLEFT,
+                (HTRIGHT, HTBOTTOM) => HTBOTTOMRIGHT,
+                (HTCLIENT, vertical) => vertical,
+                (horizontal, _) => horizontal,
+            };
+            if edge != HTCLIENT {
+                return edge as LRESULT;
+            }
+        }
+    }
+    if view::drag_area(window, client.right, point) {
+        HTCAPTION as LRESULT
+    } else {
+        HTCLIENT as LRESULT
+    }
+}
+
+fn refresh_animation(window: HWND) {
+    let mut animate = 1i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animate as *mut i32).cast(),
+            0,
+        );
+    }
+    update(window, |app| {
+        let enabled = animate != 0 && app.frame_clock.is_some();
+        if let Some(clock) = &mut app.frame_clock {
+            let visible = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
+            clock.set_enabled(enabled && visible);
+        }
+        if app.animate != enabled {
+            app.animate = enabled;
+            app.invalidate();
+        }
+    });
+}
+
 unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
+        WM_NCCALCSIZE => unsafe {
+            if IsZoomed(window) != 0 {
+                // Both forms of this message begin with the proposed client rectangle.
+                let client = &mut *(l as *mut RECT);
+                let monitor = MonitorFromRect(client, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..MONITORINFO::default()
+                };
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    *client = info.rcWork;
+                }
+            }
+            0
+        },
+        WM_NCHITTEST => frame_hit(window, l),
         WM_PAINT => unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(window, &mut paint);
@@ -374,15 +469,33 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             0
         },
         WM_SIZE => {
+            unsafe { PostMessageW(window, REFRESH_ANIMATION, 0, 0) };
             update(window, |app| {
                 app.resize_edit();
                 app.invalidate();
             });
             0
         }
+        WM_SHOWWINDOW | WM_SETTINGCHANGE => {
+            unsafe { PostMessageW(window, REFRESH_ANIMATION, 0, 0) };
+            unsafe { DefWindowProcW(window, message, w, l) }
+        }
+        REFRESH_ANIMATION => {
+            refresh_animation(window);
+            0
+        }
         WM_MOUSEMOVE => {
             update(window, |app| {
                 let target = hit(app, l);
+                if target.is_some() && app.hover.is_none() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    unsafe { TrackMouseEvent(&mut track) };
+                }
                 if target != app.hover {
                     app.hover = target;
                     app.invalidate();
@@ -395,6 +508,14 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
             });
             0
+        }
+        WM_MOUSELEAVE | WM_NCMOUSEMOVE => {
+            update(window, |app| {
+                if app.hover.take().is_some() {
+                    app.invalidate();
+                }
+            });
+            unsafe { DefWindowProcW(window, message, w, l) }
         }
         WM_LBUTTONUP => {
             update(window, |app| {
@@ -585,6 +706,7 @@ pub fn run() -> io::Result<()> {
 }
 
 fn message_loop(path: PathBuf) -> io::Result<()> {
+    let _typefaces = view::InterFonts::load()?;
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let icon = view::app_icon().unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION));
@@ -626,8 +748,9 @@ fn message_loop(path: PathBuf) -> io::Result<()> {
         }
         let message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         APP.with_borrow_mut(|app| *app = Some(App::new(window, path, icon, message)));
-        view::title_bar(window);
+        view::set_window_appearance(window);
         ShowWindow(window, SW_SHOW);
+        refresh_animation(window);
         UpdateWindow(window);
         let mut msg = MSG::default();
         let result = loop {

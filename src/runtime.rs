@@ -48,7 +48,6 @@ struct KeyState {
 pub enum Status {
     Hardware {
         connected: bool,
-        firmware: Option<(u8, u8)>,
         lighting: Result<bool, String>,
     },
     AssignmentError(String),
@@ -236,10 +235,6 @@ fn lighting_worker(
             generation.fetch_add(1, Ordering::Relaxed);
             held = None;
         }
-        let firmware = keyboard
-            .as_ref()
-            .ok()
-            .and_then(|device| device.identify().ok());
         let lighting = keyboard.and_then(|keyboard| {
             if let Some(frame) = frame {
                 keyboard.apply_frame(&frame)?;
@@ -251,7 +246,6 @@ fn lighting_worker(
         last_frame = if lighting.is_ok() { frame } else { None };
         notify(Status::Hardware {
             connected: connected.load(Ordering::Relaxed),
-            firmware,
             lighting: lighting.map_err(|error| error.to_string()),
         });
     }

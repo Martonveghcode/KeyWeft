@@ -8,11 +8,34 @@ use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL
 
 impl App {
     pub(super) fn action(&mut self, action: Action) {
-        if self.editor.is_some() && !matches!(action, Action::SaveEdit | Action::CancelEdit) {
+        if self.editor.is_some()
+            && !matches!(
+                action,
+                Action::SaveEdit
+                    | Action::CancelEdit
+                    | Action::ExpandWindow
+                    | Action::MinimizeWindow
+                    | Action::CloseWindow
+            )
+        {
             return;
         }
         let key = self.key();
         match action {
+            Action::ExpandWindow => unsafe {
+                let command = if IsZoomed(self.window) != 0 {
+                    SC_RESTORE
+                } else {
+                    SC_MAXIMIZE
+                };
+                PostMessageW(self.window, WM_SYSCOMMAND, command as usize, 0);
+            },
+            Action::MinimizeWindow => unsafe {
+                PostMessageW(self.window, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            },
+            Action::CloseWindow => unsafe {
+                PostMessageW(self.window, WM_CLOSE, 0, 0);
+            },
             Action::Page(page) => {
                 self.page = page;
                 self.hover = None;
