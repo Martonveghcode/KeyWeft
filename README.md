@@ -2,6 +2,8 @@
 
 A portable, offline Windows controller for the wired Razer BlackWidow V3 (USB 1532:024E). KeyWeft is written in Rust and uses Win32 for the interface, tray icon, and input. It sends lighting commands directly to the keyboard through the Windows HID driver.
 
+![KeyWeft showing the BlackWidow V3 keyboard, per-key colors, and assignment controls](assets/KeyWeft-screenshot.png)
+
 ## Run
 
 Launch `KeyWeft.exe` from a writable folder on 64-bit Windows 10 or 11. The app creates `KeyWeft.json` alongside the executable on the first saved change. Keep that file with the executable when moving your profiles.
