@@ -18,8 +18,9 @@ use windows_sys::Win32::{
 };
 
 pub type Color = [u8; 3];
+pub const ANIMATED_BASE: usize = 0;
 pub const PALETTE_NAMES: &[&str] = &[
-    "Window background",
+    "Animation tint",
     "Panels",
     "Dialog backdrop",
     "Keycaps",
@@ -33,6 +34,33 @@ pub const PALETTE_NAMES: &[&str] = &[
     "Alerts",
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundMode {
+    Animated,
+    Solid,
+    #[default]
+    Gradient,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Background {
+    pub mode: BackgroundMode,
+    pub solid: Color,
+    pub gradient: [Color; 2],
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self {
+            mode: BackgroundMode::default(),
+            solid: [13, 16, 20],
+            gradient: [[185, 200, 238], [52, 50, 86]],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Theme {
@@ -40,9 +68,64 @@ pub struct Theme {
     pub font: String,
 }
 
+pub struct ThemePreset {
+    pub name: &'static str,
+    colors: [Color; 6],
+    accent_text: Color,
+}
+
+const PRESET_COLOR_SLOTS: [usize; 6] = [3, 1, 5, 7, 9, 10];
+
+pub const THEME_PRESETS: [ThemePreset; 2] = [
+    ThemePreset {
+        name: "Midnight Indigo",
+        colors: [
+            [0x20, 0x28, 0x3C],
+            [0x1C, 0x22, 0x34],
+            [0x42, 0x4D, 0x6A],
+            [0x85, 0x8F, 0xF2],
+            [0xF1, 0xF4, 0xFF],
+            [0xAB, 0xB5, 0xCE],
+        ],
+        accent_text: [0x20, 0x28, 0x3C],
+    },
+    FROSTED_PLATINUM,
+];
+
+const FROSTED_PLATINUM: ThemePreset = ThemePreset {
+    name: "Frosted Platinum",
+    colors: [
+        [0xDE, 0xE4, 0xF0],
+        [0xE9, 0xED, 0xF7],
+        [0xC5, 0xCF, 0xE3],
+        [0x4E, 0x5F, 0xB8],
+        [0x22, 0x2A, 0x40],
+        [0x4D, 0x59, 0x75],
+    ],
+    accent_text: [0xF1, 0xF4, 0xFF],
+};
+
+impl ThemePreset {
+    pub fn matches(&self, theme: &Theme) -> bool {
+        self.palette().all(|(slot, color)| theme.colors[slot] == color)
+    }
+
+    pub fn apply(&self, theme: &mut Theme) {
+        for (slot, color) in self.palette() {
+            theme.colors[slot] = color;
+        }
+        theme.colors[4] = theme.colors[9];
+        theme.colors[8] = self.accent_text;
+    }
+
+    fn palette(&self) -> impl Iterator<Item = (usize, Color)> {
+        PRESET_COLOR_SLOTS.into_iter().zip(self.colors)
+    }
+}
+
 impl Default for Theme {
     fn default() -> Self {
-        Self {
+        let mut theme = Self {
             colors: [
                 [13, 16, 20],
                 [20, 25, 32],
@@ -58,7 +141,9 @@ impl Default for Theme {
                 [255, 171, 146],
             ],
             font: "Inter".into(),
-        }
+        };
+        FROSTED_PLATINUM.apply(&mut theme);
+        theme
     }
 }
 
@@ -261,6 +346,8 @@ pub struct Config {
     #[serde(default)]
     pub theme: Theme,
     #[serde(default)]
+    pub background: Background,
+    #[serde(default)]
     pub backup_folder: Option<PathBuf>,
 }
 
@@ -271,6 +358,7 @@ impl Default for Config {
             active: 0,
             profiles: vec![Profile::default()],
             theme: Theme::default(),
+            background: Background::default(),
             backup_folder: None,
         }
     }

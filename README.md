@@ -2,7 +2,7 @@
 
 A portable, offline Windows controller for the wired Razer BlackWidow V3 (USB 1532:024E). KeyWeft is written in Rust and uses Win32 for the interface, tray icon, and input. It sends lighting commands directly to the keyboard through the Windows HID driver.
 
-**[Download KeyWeft.exe](https://github.com/Martonveghcode/KeyWeft/releases/latest/download/KeyWeft.exe)** and open it on 64-bit Windows 10 or 11. No installer is needed.
+**[Download KeyWeft.exe](https://github.com/Martonveghcode/KeyWeft/releases/latest/download/KeyWeft.exe)** and open it on 64-bit Windows 10 or 11. No installer is needed. KeyWeft starts in the system tray; click its tray icon to open the window.
 
 ![KeyWeft showing the BlackWidow V3 keyboard, per-key colors, and assignment controls](assets/KeyWeft-screenshot.png)
 
@@ -20,7 +20,8 @@ KeyWeft saves your profiles in `KeyWeft.json` beside the executable. When updati
 - **Back up now** exports all profiles and interface settings. **Restore backup** restores them from an KeyWeft JSON file. After you choose an automatic backup folder, each saved change writes a fresh, complete snapshot with a UTC timestamp. A save is rejected if its automatic backup cannot be written.
 - **Import Synapse 4** opens a `.synapse4` keyboard export. It creates profiles with supported Standard and Hypershift assignments and saved brightness. Select the imported profile to activate its assignments.
 - **Import Chroma lighting** reads static per-key colors from a `.ChromaEffects` export and applies them to the layer currently selected in the editor. Select the intended profile and layer before importing.
-- Under **Appearance** in **Settings**, customize the background, panels, dialog backdrop, keycaps and labels, buttons, borders, accent, text, alert colors, and interface font. Windows system dialogs and menus use the Windows theme.
+- **Appearance** in **Settings** offers the Frosted Platinum and Midnight Indigo themes, plus individual colors and the interface font. Frosted Platinum is the default.
+- **Background** in **Settings** offers a two-color gradient, a single color, and animation. The default gradient goes from `#B9C8EE` to `#343256`. Windows system dialogs and menus use the Windows theme.
 
 ## Hardware and Windows behavior
 

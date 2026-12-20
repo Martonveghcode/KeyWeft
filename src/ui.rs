@@ -2,7 +2,7 @@ mod actions;
 
 use crate::{
     backdrop::{Backdrop, FrameClock},
-    config::{Binding, Config},
+    config::{BackgroundMode, Binding, Config},
     dialogs,
     layout::{KEYS, Key},
     runtime::{Runtime, Status, WM_WORKER},
@@ -33,7 +33,6 @@ use windows_sys::Win32::{
 
 const CLASS: &str = "KeyWeft.MainWindow";
 const TRAY: u32 = WM_APP + 1;
-const SHOW: u32 = WM_APP + 3;
 const EXIT: u32 = WM_APP + 4;
 const REFRESH_ANIMATION: u32 = WM_APP + 5;
 const RECONNECT_TIMER: usize = 1;
@@ -72,6 +71,10 @@ pub enum Action {
     Restore,
     Synapse,
     Chroma,
+    BackgroundMode(BackgroundMode),
+    SolidColor,
+    GradientColor(usize),
+    SelectTheme,
     ThemeColor(usize),
     Font,
     ResetTheme,
@@ -271,6 +274,9 @@ impl App {
         {
             runtime.profile(profile);
         }
+        if self.config.background.mode != next.background.mode {
+            unsafe { PostMessageW(self.window, REFRESH_ANIMATION, 0, 0) };
+        }
         self.config = next;
         self.set_notice(notice, false);
         true
@@ -437,7 +443,9 @@ fn refresh_animation(window: HWND) {
         );
     }
     update(window, |app| {
-        let enabled = animate != 0 && app.frame_clock.is_some();
+        let enabled = animate != 0
+            && app.frame_clock.is_some()
+            && app.config.background.mode == BackgroundMode::Animated;
         let visible = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
         let running = enabled && visible && unsafe { GetActiveWindow() == window };
         if let Some(clock) = &mut app.frame_clock {
@@ -638,10 +646,6 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             unsafe { DestroyWindow(window) };
             0
         }
-        SHOW => {
-            update(window, |app| app.show());
-            0
-        }
         TRAY => {
             if l as u32 == WM_LBUTTONUP || l as u32 == WM_LBUTTONDBLCLK {
                 update(window, |app| app.show());
@@ -715,10 +719,6 @@ pub fn run() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let window = FindWindowW(wide(CLASS).as_ptr(), std::ptr::null());
-            if !window.is_null() {
-                PostMessageW(window, SHOW, 0, 0);
-            }
             CloseHandle(lock);
             return Ok(());
         }
@@ -782,10 +782,13 @@ fn message_loop(path: PathBuf) -> io::Result<()> {
         }
         let message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         APP.with_borrow_mut(|app| *app = Some(App::new(window, path, icon, message)));
+        let mut tray_available = false;
+        update(window, |app| tray_available = app.tray);
+        if !tray_available {
+            DestroyWindow(window);
+            return Err(io::Error::other("Could not create the KeyWeft tray icon."));
+        }
         view::set_window_appearance(window);
-        ShowWindow(window, SW_SHOW);
-        refresh_animation(window);
-        UpdateWindow(window);
         let mut msg = MSG::default();
         let result = loop {
             let code = GetMessageW(&mut msg, null_mut(), 0, 0);

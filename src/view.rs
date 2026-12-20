@@ -1,5 +1,5 @@
 use crate::{
-    config::{Color, PALETTE_NAMES, Theme},
+    config::{ANIMATED_BASE, Background, BackgroundMode, Color, PALETTE_NAMES, THEME_PRESETS, Theme},
     dialogs::colorref,
     layout::{BOARD_WIDTH, KEYS},
     ui::{Action, App, AssignmentType, Field, Page},
@@ -18,7 +18,6 @@ use windows_sys::Win32::{
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
-const BG: usize = 0;
 const PANEL: usize = 1;
 const MODAL: usize = 2;
 const KEY: usize = 3;
@@ -489,6 +488,47 @@ impl Layers {
 #[derive(Default)]
 pub struct RenderCache(Option<Layers>);
 
+fn paint_static_background(dc: HDC, width: i32, height: i32, background: &Background) {
+    let mut color = background.solid;
+    if background.mode == BackgroundMode::Gradient {
+        let vertex = |x, y, [r, g, b]: Color| TRIVERTEX {
+            x,
+            y,
+            Red: u16::from(r) << 8,
+            Green: u16::from(g) << 8,
+            Blue: u16::from(b) << 8,
+            Alpha: 0,
+        };
+        let vertices = [
+            vertex(0, 0, background.gradient[0]),
+            vertex(width, height, background.gradient[1]),
+        ];
+        let mesh = GRADIENT_RECT { UpperLeft: 0, LowerRight: 1 };
+        if unsafe {
+            GdiGradientFill(
+                dc,
+                vertices.as_ptr(),
+                vertices.len() as u32,
+                (&raw const mesh).cast(),
+                1,
+                GRADIENT_FILL_RECT_V,
+            )
+        } != 0
+        {
+            return;
+        }
+        color = background.gradient[0];
+    }
+    unsafe {
+        SetDCBrushColor(dc, colorref(color));
+        FillRect(
+            dc,
+            &RECT { left: 0, top: 0, right: width, bottom: height },
+            GetStockObject(DC_BRUSH),
+        );
+    }
+}
+
 pub fn paint(app: &mut App, window: HWND, dc: HDC) {
     let mut rect = RECT::default();
     unsafe { GetClientRect(window, &mut rect) };
@@ -503,19 +543,24 @@ pub fn paint(app: &mut App, window: HWND, dc: HDC) {
         drawing.0 = Layers::new(dc, size);
         app.controls_dirty.set(true);
     }
-    let base = app.config.theme.colors[BG];
+    let base = app.config.theme.colors[ANIMATED_BASE];
+    let background = &app.config.background;
     if let Some(layers) = drawing.0.as_mut() {
         if app.controls_dirty.replace(false) {
             app.hits = layers.rebuild_controls(app, width, height, scale);
         }
         unsafe {
-            // Finish GDI access to the DIB before updating its pixels directly.
-            GdiFlush();
-            let pixels = std::slice::from_raw_parts_mut(
-                layers.frame.pixels,
-                width as usize * height as usize,
-            );
-            app.backdrop.rasterize(pixels, width, height, scale, base);
+            if background.mode == BackgroundMode::Animated {
+                // Finish GDI access to the DIB before updating its pixels directly.
+                GdiFlush();
+                let pixels = std::slice::from_raw_parts_mut(
+                    layers.frame.pixels,
+                    width as usize * height as usize,
+                );
+                app.backdrop.rasterize(pixels, width, height, scale, base);
+            } else {
+                paint_static_background(layers.frame.dc, width, height, background);
+            }
             GdiAlphaBlend(
                 layers.frame.dc,
                 0,
@@ -537,7 +582,11 @@ pub fn paint(app: &mut App, window: HWND, dc: HDC) {
             BitBlt(dc, 0, 0, width, height, layers.frame.dc, 0, 0, SRCCOPY);
         }
     } else {
-        app.backdrop.draw(dc, width, height, scale, base);
+        if background.mode == BackgroundMode::Animated {
+            app.backdrop.draw(dc, width, height, scale, base);
+        } else {
+            paint_static_background(dc, width, height, background);
+        }
         let fonts = create_fonts(app, scale);
         app.hits = draw_controls(app, dc, null_mut(), width, height, scale, fonts);
         unsafe {
@@ -670,7 +719,8 @@ fn window_controls(p: &mut Canvas<'_>) {
 
 fn header(p: &mut Canvas<'_>, app: &App) {
     let nav = navigation_bounds(p.width);
-    p.glass(nav, [17, 21, 27], 214, 22.);
+    let panel = mix(p.swatch(PANEL), p.swatch(BUTTON), 34);
+    p.surface(nav, panel, panel, 24.);
     for (index, (page, label)) in [(Page::Keyboard, "Keyboard"), (Page::Settings, "Settings")]
         .into_iter()
         .enumerate()
@@ -680,19 +730,15 @@ fn header(p: &mut Canvas<'_>, app: &App) {
         let active = app.page == page;
         let focus = p.focus == Some(action);
         let hover = p.hover == Some(action);
-        if active || hover || focus {
-            p.glass(r, p.swatch(ACCENT), 33, 10.);
-            if focus {
-                p.outline(r.inset(-2.), p.swatch(TEXT), 12.);
-            }
+        if active || hover {
+            let tint = if active { 43 } else { 18 };
+            let fill = mix(panel, p.swatch(ACCENT), tint);
+            p.surface(r, fill, fill, 13.);
         }
-        p.text(
-            r,
-            label,
-            Face::Body,
-            if active || focus { TEXT } else { MUTED },
-            DT_CENTER,
-        );
+        if focus {
+            p.outline(r.inset(-2.), p.swatch(TEXT), 15.);
+        }
+        p.text(r, label, Face::Emphasis, TEXT, DT_CENTER);
         p.hits.push(Hit {
             rect: r.px(p.scale),
             action,
@@ -703,20 +749,14 @@ fn header(p: &mut Canvas<'_>, app: &App) {
 fn keyboard(p: &mut Canvas<'_>, app: &App) {
     let profile = app.config.active();
     let right = p.width - MARGIN;
-    p.left(
-        BoxRect(MARGIN, 97., 66., 37.),
-        "Profile",
-        Face::Small,
-        MUTED,
-    );
     p.button(
-        BoxRect(MARGIN + 62., 97., 231., 37.),
+        BoxRect(MARGIN, 97., 231., 37.),
         &format!("{}  ▾", profile.name),
         Action::SelectProfile,
         false,
     );
     p.button(
-        BoxRect(MARGIN + 303., 97., 128., 37.),
+        BoxRect(MARGIN + 241., 97., 128., 37.),
         if app.shifted {
             "Hypershift ▪"
         } else {
@@ -864,6 +904,58 @@ fn settings(p: &mut Canvas<'_>, app: &App) {
     let left = (width * 0.42).min(442.);
     profiles(p, app, MARGIN, left);
     appearance(p, app, MARGIN + left + 18., width - left - 18.);
+    background_settings(p, app, MARGIN, width);
+}
+
+fn background_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
+    p.card(BoxRect(x, 533., width, 84.));
+    let left = x + 17.;
+    p.left(BoxRect(left, 539., 180., 26.), "Background", Face::Section, TEXT);
+    let background = &app.config.background;
+    for (index, (mode, label)) in [
+        (BackgroundMode::Animated, "Animated"),
+        (BackgroundMode::Solid, "Single color"),
+        (BackgroundMode::Gradient, "Gradient"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.button(
+            BoxRect(left + index as f32 * 112., 572., 104., 29.),
+            label,
+            Action::BackgroundMode(mode),
+            background.mode == mode,
+        );
+    }
+    let color_x = left + 350.;
+    let cell = ((width - 384.) / 2.).min(184.);
+    match background.mode {
+        BackgroundMode::Animated => color_setting(
+            p,
+            BoxRect(color_x, 563., cell, 45.),
+            PALETTE_NAMES[ANIMATED_BASE],
+            p.swatch(ANIMATED_BASE),
+            Action::ThemeColor(ANIMATED_BASE),
+        ),
+        BackgroundMode::Solid => color_setting(
+            p,
+            BoxRect(color_x, 563., cell, 45.),
+            "Background color",
+            background.solid,
+            Action::SolidColor,
+        ),
+        BackgroundMode::Gradient => {
+            for (index, label) in ["Top color", "Bottom color"].into_iter().enumerate() {
+                color_setting(
+                    p,
+                    BoxRect(color_x + index as f32 * cell, 563., cell, 45.),
+                    label,
+                    background.gradient[index],
+                    Action::GradientColor(index),
+                );
+            }
+        }
+    }
 }
 
 fn profiles(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
@@ -991,10 +1083,20 @@ fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
     let left = x + 17.;
     let right = x + width - 17.;
     p.left(
-        BoxRect(left, 109., 180., 28.),
+        BoxRect(left, 109., 110., 28.),
         "Appearance",
         Face::Section,
         TEXT,
+    );
+    let theme_name = THEME_PRESETS
+        .iter()
+        .find(|preset| preset.matches(&app.config.theme))
+        .map_or("Choose theme", |preset| preset.name);
+    p.button(
+        BoxRect(right - 307., 110., 166., 29.),
+        &format!("{theme_name}  ▾"),
+        Action::SelectTheme,
+        false,
     );
     p.button(
         BoxRect(right - 133., 110., 133., 29.),
@@ -1003,36 +1105,17 @@ fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
         false,
     );
     let cell = (right - left - 9.) / 2.;
-    for (i, label) in PALETTE_NAMES.iter().enumerate() {
-        let x = left + (i % 2) as f32 * (cell + 9.);
-        let y = 149. + (i / 2) as f32 * 51.;
-        let r = BoxRect(x, y, cell, 45.);
-        let action = Action::ThemeColor(i);
-        let highlight = p.hover == Some(action) || p.focus == Some(action);
-        if highlight {
-            p.glass(r, p.swatch(ACCENT), 33, 10.);
-            if p.focus == Some(action) {
-                p.outline(r.inset(-2.), p.swatch(TEXT), 12.);
-            }
-        }
-        let rgb = p.swatch(i);
-        p.surface(BoxRect(x + 5., y + 7., 30., 30.), rgb, rgb, 7.);
-        p.left(
-            BoxRect(x + 43., y + 2., cell - 46., 23.),
+    for (i, label) in PALETTE_NAMES.iter().enumerate().skip(1) {
+        let slot = i - 1;
+        let x = left + (slot % 2) as f32 * (cell + 9.);
+        let y = 149. + (slot / 2) as f32 * 51.;
+        color_setting(
+            p,
+            BoxRect(x, y, cell, 45.),
             label,
-            Face::Body,
-            TEXT,
+            p.swatch(i),
+            Action::ThemeColor(i),
         );
-        p.left(
-            BoxRect(x + 43., y + 23., cell - 46., 18.),
-            &format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
-            Face::Small,
-            MUTED,
-        );
-        p.hits.push(Hit {
-            rect: r.px(p.scale),
-            action,
-        });
     }
     p.left(
         BoxRect(left, 456., 160., 22.),
@@ -1052,6 +1135,33 @@ fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
         Action::Font,
         false,
     );
+}
+
+fn color_setting(p: &mut Canvas<'_>, r: BoxRect, label: &str, rgb: Color, action: Action) {
+    let BoxRect(x, y, width, _) = r;
+    if p.hover == Some(action) || p.focus == Some(action) {
+        p.glass(r, p.swatch(ACCENT), 33, 10.);
+        if p.focus == Some(action) {
+            p.outline(r.inset(-2.), p.swatch(TEXT), 12.);
+        }
+    }
+    p.surface(BoxRect(x + 5., y + 7., 30., 30.), rgb, rgb, 7.);
+    p.left(
+        BoxRect(x + 43., y + 2., width - 46., 23.),
+        label,
+        Face::Body,
+        TEXT,
+    );
+    p.left(
+        BoxRect(x + 43., y + 23., width - 46., 18.),
+        &format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+        Face::Small,
+        MUTED,
+    );
+    p.hits.push(Hit {
+        rect: r.px(p.scale),
+        action,
+    });
 }
 
 fn footer(p: &Canvas<'_>, app: &App) {

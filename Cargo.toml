@@ -1,6 +1,6 @@
 [package]
 name = "keyweft"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 description = "Offline Windows controller for the wired Razer BlackWidow V3"

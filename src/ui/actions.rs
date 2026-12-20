@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{Binding, Theme, can_hold},
+    config::{Binding, THEME_PRESETS, Theme, can_hold},
     dialogs::Files,
     import,
 };
@@ -98,6 +98,24 @@ impl App {
             Action::Restore => self.restore(),
             Action::Synapse => self.synapse(),
             Action::Chroma => self.chroma(),
+            Action::BackgroundMode(mode) => {
+                let mut next = self.config.clone();
+                next.background.mode = mode;
+                self.commit(next, "");
+            }
+            Action::SolidColor | Action::GradientColor(_) => {
+                let mut next = self.config.clone();
+                let color = match action {
+                    Action::GradientColor(index) => &mut next.background.gradient[index],
+                    _ => &mut next.background.solid,
+                };
+                if let Some(selected) = dialogs::color(self.window, *color, &mut self.custom_colors)
+                {
+                    *color = selected;
+                    self.commit(next, "Background color saved");
+                }
+            }
+            Action::SelectTheme => self.select_theme(),
             Action::ThemeColor(index) => {
                 let mut next = self.config.clone();
                 if let Some(color) = dialogs::color(
@@ -140,6 +158,28 @@ impl App {
                 wide("KeyWeft").as_ptr(),
                 MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
             ) == IDYES
+        }
+    }
+
+    fn select_theme(&mut self) {
+        let command = dialogs::menu(
+            self.window,
+            THEME_PRESETS.iter().enumerate().map(|(index, preset)| {
+                let prefix = if preset.matches(&self.config.theme) {
+                    "✓  "
+                } else {
+                    ""
+                };
+                (index as u32 + 1, format!("{prefix}{}", preset.name))
+            }),
+        );
+        if let Some(preset) = command
+            .checked_sub(1)
+            .and_then(|index| THEME_PRESETS.get(index as usize))
+        {
+            let mut next = self.config.clone();
+            preset.apply(&mut next.theme);
+            self.commit(next, format!("{} applied", preset.name));
         }
     }
 
