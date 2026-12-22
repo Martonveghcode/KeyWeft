@@ -6,6 +6,7 @@ mod dialogs;
 mod hid;
 mod import;
 mod layout;
+mod launch;
 mod runtime;
 mod ui;
 mod view;

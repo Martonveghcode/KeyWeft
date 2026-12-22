@@ -17,10 +17,10 @@ KeyWeft saves your profiles in `KeyWeft.json` beside the executable. When updati
 - Select a key on the **Keyboard** tab to set its RGB color, brightness, and assignment. A key can open a website, launch an executable, open a file through its registered Windows app, or insert text.
 - Use the **Standard / Hypershift** toggle to edit the second layer. In another app, hold **Right Ctrl** to activate the configured Hypershift colors, brightness, and assignments for the active profile. Release it to return to Standard. Unchanged keys inherit their Standard settings. To change the hold key, select a key on the **Keyboard** tab, then open the **Hypershift** menu in **Settings**.
 - In **Settings**, create, rename, and switch profiles. Changes save automatically. Closing the window keeps the current assignments active in the tray. Use **Exit KeyWeft** in the tray menu to quit.
-- **Back up now** exports all profiles and interface settings. **Restore backup** restores them from an KeyWeft JSON file. After you choose an automatic backup folder, each saved change writes a fresh, complete snapshot with a UTC timestamp. A save is rejected if its automatic backup cannot be written.
+- **Back up now** writes a complete, timestamped snapshot to the chosen backup folder. With no folder set, it asks where to save. Double-click the folder path to copy it. **Restore backup** restores profiles and interface settings from a KeyWeft JSON file. Each saved change also writes a snapshot when automatic backups are configured. A save is rejected if its automatic backup cannot be written.
 - **Import Synapse 4** opens a `.synapse4` keyboard export. It creates profiles with supported Standard and Hypershift assignments and saved brightness. Select the imported profile to activate its assignments.
 - **Import Chroma lighting** reads static per-key colors from a `.ChromaEffects` export and applies them to the layer currently selected in the editor. Select the intended profile and layer before importing.
-- **Appearance** in **Settings** offers the Frosted Platinum and Midnight Indigo themes, plus individual colors and the interface font. Frosted Platinum is the default.
+- In **Settings**, choose Frosted Platinum or Midnight Indigo, or click a color swatch to change it. Frosted Platinum is the default.
 - **Background** in **Settings** offers a two-color gradient, a single color, and animation. The default gradient goes from `#B9C8EE` to `#343256`. Windows system dialogs and menus use the Windows theme.
 
 ## Hardware and Windows behavior

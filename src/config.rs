@@ -65,7 +65,6 @@ impl Default for Background {
 #[serde(default)]
 pub struct Theme {
     pub colors: [Color; 12],
-    pub font: String,
 }
 
 pub struct ThemePreset {
@@ -107,7 +106,8 @@ const FROSTED_PLATINUM: ThemePreset = ThemePreset {
 
 impl ThemePreset {
     pub fn matches(&self, theme: &Theme) -> bool {
-        self.palette().all(|(slot, color)| theme.colors[slot] == color)
+        self.palette()
+            .all(|(slot, color)| theme.colors[slot] == color)
     }
 
     pub fn apply(&self, theme: &mut Theme) {
@@ -140,7 +140,6 @@ impl Default for Theme {
                 [184, 192, 202],
                 [255, 171, 146],
             ],
-            font: "Inter".into(),
         };
         FROSTED_PLATINUM.apply(&mut theme);
         theme
@@ -397,9 +396,6 @@ impl Config {
             || self.profiles.is_empty()
             || self.profiles.len() > 256
             || self.active >= self.profiles.len()
-            || self.theme.font.trim().is_empty()
-            || self.theme.font.encode_utf16().count() > 31
-            || self.theme.font.contains('\0')
             || self
                 .backup_folder
                 .as_ref()
@@ -452,7 +448,7 @@ impl Config {
         let backup = self
             .backup_folder
             .as_ref()
-            .map(|directory| auto_backup(directory, &data))
+            .map(|directory| write_backup(directory, &data))
             .transpose()?;
         if let Err(error) = temp.publish(path, true) {
             if let Some(backup) = backup {
@@ -465,6 +461,11 @@ impl Config {
 
     pub fn export(&self, path: &Path) -> io::Result<()> {
         StagedFile::write(path, &self.bytes()?)?.publish(path, true)
+    }
+
+    pub fn backup_to(&self, directory: &Path) -> io::Result<PathBuf> {
+        self.validate()?;
+        write_backup(directory, &self.bytes()?)
     }
 
     fn bytes(&self) -> io::Result<Vec<u8>> {
@@ -549,7 +550,7 @@ impl Drop for StagedFile {
     }
 }
 
-fn auto_backup(directory: &Path, data: &[u8]) -> io::Result<PathBuf> {
+fn write_backup(directory: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let mut utc = SYSTEMTIME::default();
     unsafe { GetSystemTime(&mut utc) };
     let stamp = format!(

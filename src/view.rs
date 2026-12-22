@@ -1,8 +1,10 @@
 use crate::{
-    config::{ANIMATED_BASE, Background, BackgroundMode, Color, PALETTE_NAMES, THEME_PRESETS, Theme},
+    config::{
+        ANIMATED_BASE, Background, BackgroundMode, Color, PALETTE_NAMES, THEME_PRESETS, Theme,
+    },
     dialogs::colorref,
     layout::{BOARD_WIDTH, KEYS},
-    ui::{Action, App, AssignmentType, Field, Page},
+    ui::{Action, App, AssignmentType, COPY_TOAST_DURATION, COPY_TOAST_MOTION, Field, Page},
     wide,
 };
 use std::{io, ptr::null_mut};
@@ -30,6 +32,32 @@ const MUTED: usize = 10;
 const ALERT: usize = 11;
 const MARGIN: f32 = 29.;
 const KEY_GAP: f32 = 4.;
+const PANEL_OPACITY: u8 = 140; // 55% alpha
+const SETTINGS_ROW_GAP: f32 = 12.;
+const SETTINGS_COLUMN_GAP: f32 = 13.;
+
+#[derive(Clone, Copy)]
+enum TextRole {
+    Heading,
+    Body,
+    Secondary,
+    Key,
+    Button,
+    PrimaryButton,
+    Navigation,
+    Status,
+}
+
+const TEXT_STYLES: [(f32, i32); 8] = [
+    (19., 700),
+    (14., 400),
+    (12., 400),
+    (13., 500),
+    (14., 400),
+    (14., 600),
+    (14., 600),
+    (12., 400),
+];
 
 pub struct Hit {
     pub rect: RECT,
@@ -60,15 +88,6 @@ impl BoxRect {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Face {
-    Section,
-    Body,
-    Small,
-    Key,
-    Emphasis,
-}
-
 struct Canvas<'a> {
     dc: HDC,
     blend: HDC,
@@ -76,7 +95,7 @@ struct Canvas<'a> {
     width: f32,
     height: f32,
     theme: &'a Theme,
-    fonts: [HFONT; 5],
+    fonts: [HFONT; TEXT_STYLES.len()],
     hits: Vec<Hit>,
     hover: Option<Action>,
     focus: Option<Action>,
@@ -87,7 +106,7 @@ pub fn scale(window: HWND) -> f32 {
     if dpi == 0 { 1. } else { dpi as f32 / 96. }
 }
 
-pub fn font(family: &str, size: i32, weight: i32) -> HFONT {
+fn font(family: &str, size: i32, weight: i32) -> HFONT {
     let family = match (family, weight) {
         ("Inter", 500) => "Inter Medium",
         ("Inter", 600) => "Inter SemiBold",
@@ -159,6 +178,7 @@ impl Canvas<'_> {
     }
 
     fn surface(&self, r: BoxRect, fill: Color, outline: Color, radius: f32) {
+        let radius = radius.min(r.2.min(r.3) / 2.);
         let r = r.px(self.scale);
         let rounding = (2. * radius * self.scale).round() as i32;
         unsafe {
@@ -179,6 +199,7 @@ impl Canvas<'_> {
     }
 
     fn glass(&self, r: BoxRect, color: Color, opacity: u8, radius: f32) {
+        let radius = radius.min(r.2.min(r.3) / 2.);
         if self.blend.is_null() {
             self.surface(r, color, color, radius);
             return;
@@ -220,15 +241,20 @@ impl Canvas<'_> {
     }
 
     fn outline(&self, r: BoxRect, color: Color, radius: f32) {
+        let radius = radius.min(r.2.min(r.3) / 2.);
         let r = r.px(self.scale);
         let diameter = (2. * radius * self.scale).round() as i32;
         unsafe {
             let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
             let brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
             SetDCPenColor(self.dc, colorref(color));
-            RoundRect(
-                self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
-            );
+            if diameter == 0 {
+                Rectangle(self.dc, r.left, r.top, r.right, r.bottom);
+            } else {
+                RoundRect(
+                    self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
+                );
+            }
             SelectObject(self.dc, pen);
             SelectObject(self.dc, brush);
         }
@@ -295,7 +321,7 @@ impl Canvas<'_> {
         );
     }
 
-    fn text(&self, r: BoxRect, value: &str, face: Face, color: usize, align: u32) {
+    fn text(&self, r: BoxRect, value: &str, face: TextRole, color: usize, align: u32) {
         if value.is_empty() {
             return;
         }
@@ -316,28 +342,33 @@ impl Canvas<'_> {
         }
     }
 
-    fn left(&self, r: BoxRect, value: &str, face: Face, color: usize) {
+    fn left(&self, r: BoxRect, value: &str, face: TextRole, color: usize) {
         self.text(r, value, face, color, DT_LEFT);
     }
 
     fn button(&mut self, r: BoxRect, value: &str, action: Action, primary: bool) {
         let hover = self.hover == Some(action);
         let focus = self.focus == Some(action);
+        let radius = 4.;
         if primary {
-            self.surface(r, self.swatch(ACCENT), self.swatch(ACCENT), 10.);
+            self.surface(r, self.swatch(ACCENT), self.swatch(ACCENT), radius);
         } else {
-            self.glass(r, self.swatch(BUTTON), 100, 10.);
+            self.glass(r, self.swatch(BUTTON), 100, radius);
             if hover || focus {
-                self.glass(r, self.swatch(ACCENT), 33, 10.);
+                self.glass(r, self.swatch(ACCENT), 33, radius);
             }
         }
         if focus {
-            self.outline(r.inset(-2.), self.swatch(ACCENT), 12.);
+            self.outline(r.inset(-2.), self.swatch(ACCENT), focus_radius(radius));
         }
         self.text(
             BoxRect(r.0 + 8., r.1, r.2 - 16., r.3),
             value,
-            if primary { Face::Emphasis } else { Face::Body },
+            if primary {
+                TextRole::PrimaryButton
+            } else {
+                TextRole::Button
+            },
             if primary { ON_ACCENT } else { TEXT },
             DT_CENTER,
         );
@@ -347,9 +378,14 @@ impl Canvas<'_> {
         });
     }
 
-    fn card(&self, r: BoxRect) {
-        self.glass(r, self.swatch(PANEL), 236, 22.);
+    fn card(&self, r: BoxRect, radius: f32) {
+        self.glass(r, self.swatch(PANEL), PANEL_OPACITY, radius);
+        self.outline(r, mix(self.swatch(PANEL), self.swatch(TEXT), 28), radius);
     }
+}
+
+fn focus_radius(radius: f32) -> f32 {
+    if radius == 0. { 0. } else { radius + 2. }
 }
 
 fn mix(base: Color, tint: Color, percent: u16) -> Color {
@@ -443,7 +479,7 @@ impl Layers {
             self.controls.pixels.write_bytes(0, count);
             self.frame.pixels.write_bytes(255, count);
         }
-        let fonts = create_fonts(app, scale);
+        let fonts = create_fonts(scale);
         let hits = draw_controls(
             app,
             self.controls.dc,
@@ -503,7 +539,10 @@ fn paint_static_background(dc: HDC, width: i32, height: i32, background: &Backgr
             vertex(0, 0, background.gradient[0]),
             vertex(width, height, background.gradient[1]),
         ];
-        let mesh = GRADIENT_RECT { UpperLeft: 0, LowerRight: 1 };
+        let mesh = GRADIENT_RECT {
+            UpperLeft: 0,
+            LowerRight: 1,
+        };
         if unsafe {
             GdiGradientFill(
                 dc,
@@ -523,7 +562,12 @@ fn paint_static_background(dc: HDC, width: i32, height: i32, background: &Backgr
         SetDCBrushColor(dc, colorref(color));
         FillRect(
             dc,
-            &RECT { left: 0, top: 0, right: width, bottom: height },
+            &RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
             GetStockObject(DC_BRUSH),
         );
     }
@@ -587,7 +631,7 @@ pub fn paint(app: &mut App, window: HWND, dc: HDC) {
         } else {
             paint_static_background(dc, width, height, background);
         }
-        let fonts = create_fonts(app, scale);
+        let fonts = create_fonts(scale);
         app.hits = draw_controls(app, dc, null_mut(), width, height, scale, fonts);
         unsafe {
             for font in fonts {
@@ -598,14 +642,12 @@ pub fn paint(app: &mut App, window: HWND, dc: HDC) {
     app.drawing = drawing;
 }
 
-fn create_fonts(app: &App, scale: f32) -> [HFONT; 5] {
-    [(19., 700), (14., 400), (12., 400), (13., 500), (14., 600)].map(|(size, weight)| {
-        font(
-            &app.config.theme.font,
-            (size * scale).round() as i32,
-            weight,
-        )
-    })
+fn create_fonts(scale: f32) -> [HFONT; TEXT_STYLES.len()] {
+    TEXT_STYLES.map(|(size, weight)| font("Inter", (size * scale).round() as i32, weight))
+}
+
+pub fn input_font(scale: f32) -> HFONT {
+    font("Inter", (18. * scale).round() as i32, 400)
 }
 
 fn draw_controls(
@@ -615,7 +657,7 @@ fn draw_controls(
     width: i32,
     height: i32,
     scale: f32,
-    fonts: [HFONT; 5],
+    fonts: [HFONT; TEXT_STYLES.len()],
 ) -> Vec<Hit> {
     let mut painter = Canvas {
         dc,
@@ -720,7 +762,7 @@ fn window_controls(p: &mut Canvas<'_>) {
 fn header(p: &mut Canvas<'_>, app: &App) {
     let nav = navigation_bounds(p.width);
     let panel = mix(p.swatch(PANEL), p.swatch(BUTTON), 34);
-    p.surface(nav, panel, panel, 24.);
+    p.surface(nav, panel, panel, 4.);
     for (index, (page, label)) in [(Page::Keyboard, "Keyboard"), (Page::Settings, "Settings")]
         .into_iter()
         .enumerate()
@@ -733,12 +775,12 @@ fn header(p: &mut Canvas<'_>, app: &App) {
         if active || hover {
             let tint = if active { 43 } else { 18 };
             let fill = mix(panel, p.swatch(ACCENT), tint);
-            p.surface(r, fill, fill, 13.);
+            p.surface(r, fill, fill, 0.);
         }
         if focus {
-            p.outline(r.inset(-2.), p.swatch(TEXT), 15.);
+            p.outline(r.inset(-2.), p.swatch(TEXT), 0.);
         }
-        p.text(r, label, Face::Emphasis, TEXT, DT_CENTER);
+        p.text(r, label, TextRole::Navigation, TEXT, DT_CENTER);
         p.hits.push(Hit {
             rect: r.px(p.scale),
             action,
@@ -815,9 +857,10 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
                 action,
             });
         } else {
-            p.surface(r, fill, fill, 8.);
+            let radius = 1.;
+            p.surface(r, fill, fill, radius);
             if p.focus == Some(action) {
-                p.outline(r.inset(-2.), p.swatch(TEXT), 10.);
+                p.outline(r.inset(-2.), p.swatch(TEXT), focus_radius(radius));
             }
         }
         let name = if key.scan == 28 {
@@ -830,7 +873,7 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
         p.text(
             BoxRect(r.0 + 1., r.1, r.2 - 2., r.3 - 1.),
             name,
-            Face::Key,
+            TextRole::Key,
             KEY_TEXT,
             DT_CENTER,
         );
@@ -847,24 +890,14 @@ fn keyboard(p: &mut Canvas<'_>, app: &App) {
     let y = top + deck_height + 13.;
     let bar_width = 574.;
     let bar_x = (p.width - bar_width) / 2.;
-    p.card(BoxRect(bar_x, y, bar_width, 68.));
+    p.card(BoxRect(bar_x, y, bar_width, 68.), 3.);
     let key = app.key();
     let light = profile.light(key.led, app.shifted);
     p.left(
-        BoxRect(bar_x + 15., y + 8., 112., 25.),
+        BoxRect(bar_x + 15., y + 15., 112., 37.),
         key.label,
-        Face::Section,
+        TextRole::Heading,
         TEXT,
-    );
-    p.left(
-        BoxRect(bar_x + 15., y + 33., 106., 25.),
-        if app.shifted {
-            "Hypershift layer"
-        } else {
-            "Standard layer"
-        },
-        Face::Small,
-        MUTED,
     );
     let lighting_x = bar_x + 133.;
     p.button(
@@ -903,14 +936,26 @@ fn settings(p: &mut Canvas<'_>, app: &App) {
     let width = p.width - 2. * MARGIN;
     let left = (width * 0.42).min(442.);
     profiles(p, app, MARGIN, left);
-    appearance(p, app, MARGIN + left + 18., width - left - 18.);
+    let columns = SETTINGS_COLUMN_GAP;
+    theme_settings(p, app, MARGIN + left + columns, width - left - columns);
     background_settings(p, app, MARGIN, width);
+    if app.editor.is_none()
+        && let Some(started) = app.copy_toast
+    {
+        copy_feedback(p, started.elapsed());
+    }
 }
 
 fn background_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
-    p.card(BoxRect(x, 533., width, 84.));
+    let top = 503.;
+    p.card(BoxRect(x, top, width, 84.), 3.);
     let left = x + 17.;
-    p.left(BoxRect(left, 539., 180., 26.), "Background", Face::Section, TEXT);
+    p.left(
+        BoxRect(left, top + 6., 180., 26.),
+        "Background",
+        TextRole::Heading,
+        TEXT,
+    );
     let background = &app.config.background;
     for (index, (mode, label)) in [
         (BackgroundMode::Animated, "Animated"),
@@ -921,7 +966,7 @@ fn background_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
     .enumerate()
     {
         p.button(
-            BoxRect(left + index as f32 * 112., 572., 104., 29.),
+            BoxRect(left + index as f32 * 112., top + 39., 104., 29.),
             label,
             Action::BackgroundMode(mode),
             background.mode == mode,
@@ -932,14 +977,14 @@ fn background_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
     match background.mode {
         BackgroundMode::Animated => color_setting(
             p,
-            BoxRect(color_x, 563., cell, 45.),
+            BoxRect(color_x, top + 30., cell, 45.),
             PALETTE_NAMES[ANIMATED_BASE],
             p.swatch(ANIMATED_BASE),
             Action::ThemeColor(ANIMATED_BASE),
         ),
         BackgroundMode::Solid => color_setting(
             p,
-            BoxRect(color_x, 563., cell, 45.),
+            BoxRect(color_x, top + 30., cell, 45.),
             "Background color",
             background.solid,
             Action::SolidColor,
@@ -948,7 +993,7 @@ fn background_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
             for (index, label) in ["Top color", "Bottom color"].into_iter().enumerate() {
                 color_setting(
                     p,
-                    BoxRect(color_x + index as f32 * cell, 563., cell, 45.),
+                    BoxRect(color_x + index as f32 * cell, top + 30., cell, 45.),
                     label,
                     background.gradient[index],
                     Action::GradientColor(index),
@@ -959,40 +1004,46 @@ fn background_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
 }
 
 fn profiles(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
+    let profile = 101.;
+    let hypershift = profile + 105. + SETTINGS_ROW_GAP;
+    let backups = hypershift + 52. + SETTINGS_ROW_GAP;
+    let imports = backups + 116. + SETTINGS_ROW_GAP;
+    p.card(BoxRect(x, profile, width, 105.), 4.);
+    p.card(BoxRect(x, hypershift, width, 52.), 4.);
+    p.card(BoxRect(x, backups, width, imports + 81. - backups), 4.);
+
     let inner = x + 17.;
     let right = x + width - 17.;
     let half = (right - inner - 8.) / 2.;
-    p.card(BoxRect(x, 101., width, 105.));
     p.left(
-        BoxRect(inner, 110., 130., 24.),
+        BoxRect(inner, profile + 9., 130., 24.),
         "Profiles",
-        Face::Section,
+        TextRole::Heading,
         TEXT,
     );
     p.button(
-        BoxRect(inner, 137., right - inner, 28.),
+        BoxRect(inner, profile + 36., right - inner, 28.),
         &format!("{}  ▾", app.config.active().name),
         Action::SelectProfile,
         false,
     );
     p.button(
-        BoxRect(inner, 171., half, 26.),
+        BoxRect(inner, profile + 70., half, 26.),
         "Rename",
         Action::Rename,
         false,
     );
     p.button(
-        BoxRect(right - half, 171., half, 26.),
+        BoxRect(right - half, profile + 70., half, 26.),
         "New profile",
         Action::New,
         true,
     );
 
-    p.card(BoxRect(x, 218., width, 82.));
     p.left(
-        BoxRect(inner, 226., 125., 25.),
+        BoxRect(inner, hypershift + 8., 125., 25.),
         "Hypershift",
-        Face::Section,
+        TextRole::Heading,
         TEXT,
     );
     let hold_key = match app.config.active().hypershift.trigger {
@@ -1006,94 +1057,77 @@ fn profiles(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
     };
 
     p.button(
-        BoxRect(right - 138., 225., 138., 29.),
+        BoxRect(right - 138., hypershift + 7., 138., 29.),
         &format!("{hold_key}  ▾"),
         Action::HypershiftKey,
         false,
     );
     p.left(
-        BoxRect(inner, 260., right - inner, 27.),
-        "Select a key on the Keyboard tab to assign it here.",
-        Face::Small,
-        MUTED,
-    );
-
-    p.card(BoxRect(x, 312., width, 116.));
-    p.left(
-        BoxRect(inner, 320., 120., 25.),
+        BoxRect(inner, backups + 8., 120., 25.),
         "Backups",
-        Face::Section,
+        TextRole::Heading,
         TEXT,
     );
     p.button(
-        BoxRect(right - 133., 321., 133., 28.),
+        BoxRect(right - 133., backups + 9., 133., 28.),
         "Choose folder",
         Action::BackupFolder,
         false,
     );
-    let folder = app
-        .config
-        .backup_folder
-        .as_ref()
-        .map(|path| path.to_string_lossy());
-    p.left(
-        BoxRect(inner, 353., right - inner, 23.),
-        folder
-            .as_deref()
-            .unwrap_or("Choose a folder for automatic backups."),
-        Face::Small,
-        MUTED,
-    );
+    if let Some(folder) = &app.config.backup_folder {
+        let row = BoxRect(inner, backups + 40., right - inner, 25.);
+        p.left(row, &folder.to_string_lossy(), TextRole::Secondary, MUTED);
+        if p.focus == Some(Action::CopyBackupPath) {
+            p.outline(row.inset(-2.), p.swatch(ACCENT), 0.);
+        }
+        p.hits.push(Hit {
+            rect: row.px(p.scale),
+            action: Action::CopyBackupPath,
+        });
+    }
     p.button(
-        BoxRect(inner, 384., half, 29.),
+        BoxRect(inner, backups + 72., half, 29.),
         "Back up now",
         Action::Backup,
         false,
     );
     p.button(
-        BoxRect(right - half, 384., half, 29.),
+        BoxRect(right - half, backups + 72., half, 29.),
         "Restore backup",
         Action::Restore,
         false,
     );
 
-    p.card(BoxRect(x, 440., width, 81.));
     p.left(
-        BoxRect(inner, 448., 180., 25.),
+        BoxRect(inner, imports + 8., 180., 25.),
         "Razer imports",
-        Face::Section,
+        TextRole::Heading,
         TEXT,
     );
     p.button(
-        BoxRect(inner, 478., half, 29.),
+        BoxRect(inner, imports + 38., half, 29.),
         "Import Synapse 4",
         Action::Synapse,
         false,
     );
     p.button(
-        BoxRect(right - half, 478., half, 29.),
+        BoxRect(right - half, imports + 38., half, 29.),
         "Import Chroma",
         Action::Chroma,
         false,
     );
 }
 
-fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
-    p.card(BoxRect(x, 101., width, 420.));
+fn theme_settings(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
+    p.card(BoxRect(x, 101., width, 390.), 2.);
     let left = x + 17.;
     let right = x + width - 17.;
-    p.left(
-        BoxRect(left, 109., 110., 28.),
-        "Appearance",
-        Face::Section,
-        TEXT,
-    );
     let theme_name = THEME_PRESETS
         .iter()
         .find(|preset| preset.matches(&app.config.theme))
         .map_or("Choose theme", |preset| preset.name);
     p.button(
-        BoxRect(right - 307., 110., 166., 29.),
+        BoxRect(left, 110., 166., 29.),
         &format!("{theme_name}  ▾"),
         Action::SelectTheme,
         false,
@@ -1117,28 +1151,10 @@ fn appearance(p: &mut Canvas<'_>, app: &App, x: f32, width: f32) {
             Action::ThemeColor(i),
         );
     }
-    p.left(
-        BoxRect(left, 456., 160., 22.),
-        "Interface font",
-        Face::Body,
-        TEXT,
-    );
-    p.left(
-        BoxRect(left, 480., right - left - 120., 22.),
-        &app.config.theme.font,
-        Face::Small,
-        MUTED,
-    );
-    p.button(
-        BoxRect(right - 106., 464., 106., 32.),
-        "Change font",
-        Action::Font,
-        false,
-    );
 }
 
 fn color_setting(p: &mut Canvas<'_>, r: BoxRect, label: &str, rgb: Color, action: Action) {
-    let BoxRect(x, y, width, _) = r;
+    let BoxRect(x, y, width, height) = r;
     if p.hover == Some(action) || p.focus == Some(action) {
         p.glass(r, p.swatch(ACCENT), 33, 10.);
         if p.focus == Some(action) {
@@ -1147,21 +1163,43 @@ fn color_setting(p: &mut Canvas<'_>, r: BoxRect, label: &str, rgb: Color, action
     }
     p.surface(BoxRect(x + 5., y + 7., 30., 30.), rgb, rgb, 7.);
     p.left(
-        BoxRect(x + 43., y + 2., width - 46., 23.),
+        BoxRect(x + 43., y, width - 46., height),
         label,
-        Face::Body,
+        TextRole::Body,
         TEXT,
-    );
-    p.left(
-        BoxRect(x + 43., y + 23., width - 46., 18.),
-        &format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
-        Face::Small,
-        MUTED,
     );
     p.hits.push(Hit {
         rect: r.px(p.scale),
         action,
     });
+}
+
+fn copy_feedback(p: &Canvas<'_>, elapsed: std::time::Duration) {
+    let remaining = COPY_TOAST_DURATION.saturating_sub(elapsed);
+    if remaining.is_zero() {
+        return;
+    }
+    let Some(anchor) = p
+        .hits
+        .iter()
+        .find(|hit| hit.action == Action::CopyBackupPath)
+    else {
+        return;
+    };
+    let progress = elapsed.min(remaining).as_secs_f32() / COPY_TOAST_MOTION.as_secs_f32();
+    let slide = 8. * (1. - progress.min(1.)).powi(2);
+    let width = 122.;
+    let x = (anchor.rect.left + anchor.rect.right) as f32 / (2. * p.scale) - width / 2.;
+    let y = anchor.rect.top as f32 / p.scale - 31. + slide;
+    let bounds = BoxRect(x, y, width, 29.);
+    p.surface(bounds, p.swatch(ACCENT), p.swatch(ACCENT), 6.);
+    p.text(
+        bounds,
+        "Path copied",
+        TextRole::Status,
+        ON_ACCENT,
+        DT_CENTER,
+    );
 }
 
 fn footer(p: &Canvas<'_>, app: &App) {
@@ -1172,7 +1210,7 @@ fn footer(p: &Canvas<'_>, app: &App) {
     p.left(
         BoxRect(MARGIN, y + 4., p.width - MARGIN * 2., 28.),
         &app.notice,
-        Face::Small,
+        TextRole::Status,
         if app.error { ALERT } else { MUTED },
     );
 }
@@ -1220,11 +1258,11 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
     p.hits.clear();
     p.glass(BoxRect(0., 0., p.width, p.height), p.swatch(MODAL), 170, 0.);
     let panel = editor_box(p.width, p.height, field);
-    p.card(panel);
+    p.card(panel, 3.);
     p.left(
         BoxRect(panel.0 + 19., panel.1 + 13., panel.2 - 38., 29.),
         field.title(),
-        Face::Section,
+        TextRole::Heading,
         TEXT,
     );
     let message = if app.error && !app.notice.is_empty() {
@@ -1235,7 +1273,7 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
     p.left(
         BoxRect(panel.0 + 19., panel.1 + 46., panel.2 - 38., 23.),
         message,
-        Face::Small,
+        TextRole::Secondary,
         if app.error { ALERT } else { MUTED },
     );
     if let Field::Assignment = field {
@@ -1271,7 +1309,7 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
         p.left(
             BoxRect(x, panel.1 + 115., 250., 22.),
             title,
-            Face::Small,
+            TextRole::Secondary,
             MUTED,
         );
         if matches!(kind, AssignmentType::Executable | AssignmentType::File) {
@@ -1297,7 +1335,7 @@ fn editor_overlay(p: &mut Canvas<'_>, field: Field, app: &App) {
             p.left(
                 BoxRect(x + 43., panel.1 + panel.3 - 54., 112., 36.),
                 "Remove",
-                Face::Small,
+                TextRole::Secondary,
                 MUTED,
             );
         }

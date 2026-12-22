@@ -86,12 +86,26 @@ impl App {
             Action::AssignmentDelete => self.delete_assignment(),
             Action::Assignment => (),
             Action::BackupFolder => {
-                if let Some(folder) =
-                    dialogs::folder(self.window, self.config.backup_folder.as_deref())
-                {
-                    let mut next = self.config.clone();
-                    next.backup_folder = Some(folder);
-                    self.commit(next, "Automatic backup folder saved");
+                match dialogs::folder(self.window, self.config.backup_folder.as_deref()) {
+                    Ok(Some(folder)) if self.config.backup_folder.as_ref() != Some(&folder) => {
+                        let mut next = self.config.clone();
+                        next.backup_folder = Some(folder);
+                        self.commit(next, "Automatic backup folder saved");
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.set_notice(format!("Could not choose a folder. {error}"), true)
+                    }
+                }
+            }
+            Action::CopyBackupPath => {
+                if let Some(folder) = &self.config.backup_folder {
+                    if dialogs::copy_text(self.window, folder) {
+                        self.copy_toast = Some(Instant::now());
+                        unsafe { SetTimer(self.window, COPY_TIMER, 16, None) };
+                    } else {
+                        self.set_notice("Clipboard unavailable", true);
+                    }
                 }
             }
             Action::Backup => self.manual_backup(),
@@ -127,7 +141,6 @@ impl App {
                     self.commit(next, "Interface colors saved");
                 }
             }
-            Action::Font => self.start_edit(Field::Font, &self.config.theme.font.clone()),
             Action::ResetTheme => {
                 let mut next = self.config.clone();
                 next.theme = Theme::default();
@@ -306,7 +319,9 @@ impl App {
             );
             return;
         }
-        if let Some(path) = self.choose_file(Files::Backup, true) {
+        let result = if let Some(directory) = &self.config.backup_folder {
+            self.config.backup_to(directory)
+        } else if let Some(path) = self.choose_file(Files::Backup, true) {
             if path == self.path {
                 self.set_notice(
                     "Choose a filename different from the active configuration.",
@@ -314,10 +329,13 @@ impl App {
                 );
                 return;
             }
-            match self.config.export(&path) {
-                Ok(()) => self.set_notice(format!("Backup saved to {}", path.display()), false),
-                Err(error) => self.set_notice(format!("Backup failed. {error}"), true),
-            }
+            self.config.export(&path).map(|()| path)
+        } else {
+            return;
+        };
+        match result {
+            Ok(path) => self.set_notice(format!("Backup saved to {}", path.display()), false),
+            Err(error) => self.set_notice(format!("Backup failed. {error}"), true),
         }
     }
 
@@ -471,11 +489,7 @@ impl App {
                 self.set_notice("Windows could not create the editor.", true);
                 return;
             }
-            let font = view::font(
-                &self.config.theme.font,
-                (18. * view::scale(self.window)) as i32,
-                400,
-            );
+            let font = view::input_font(view::scale(self.window));
             let brush = CreateSolidBrush(dialogs::colorref(self.config.theme.colors[5]));
             self.editor = Some(Editor {
                 field,
@@ -485,7 +499,9 @@ impl App {
                 assignment_type: AssignmentType::Website,
                 drafts: std::array::from_fn(|_| String::new()),
             });
-            SendMessageW(control, WM_SETFONT, font as usize, 1);
+            if !font.is_null() {
+                SendMessageW(control, WM_SETFONT, font as usize, 1);
+            }
             SendMessageW(control, EM_SETLIMITTEXT, 8192, 0);
             SendMessageW(control, EM_SETMARGINS, 3, 10 | (10 << 16));
             SetFocus(control);
@@ -566,18 +582,6 @@ impl App {
                         .insert(self.key().scan, binding);
                 })
             }
-            Field::Font => {
-                let name = text.trim();
-                if name.is_empty()
-                    || name.encode_utf16().count() > 31
-                    || name.contains(char::is_control)
-                {
-                    Err("Enter a font family with 1 to 31 characters.")
-                } else {
-                    next.theme.font = name.into();
-                    Ok(())
-                }
-            }
         };
         match result {
             Ok(()) if self.commit(next, "Configuration saved") => self.end_edit(),
@@ -610,6 +614,18 @@ impl App {
                     1,
                 )
             };
+        }
+    }
+
+    pub(super) fn refresh_editor_font(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            let font = view::input_font(view::scale(self.window));
+            if !font.is_null() {
+                unsafe {
+                    SendMessageW(editor.control, WM_SETFONT, font as usize, 1);
+                    DeleteObject(std::mem::replace(&mut editor.font, font));
+                }
+            }
         }
     }
 }

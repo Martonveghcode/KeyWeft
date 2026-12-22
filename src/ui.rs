@@ -15,6 +15,7 @@ use std::{
     mem::size_of,
     path::PathBuf,
     ptr::null_mut,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Devices::HumanInterfaceDevice::HidD_GetHidGuid,
@@ -36,6 +37,9 @@ const TRAY: u32 = WM_APP + 1;
 const EXIT: u32 = WM_APP + 4;
 const REFRESH_ANIMATION: u32 = WM_APP + 5;
 const RECONNECT_TIMER: usize = 1;
+const COPY_TIMER: usize = 2;
+pub const COPY_TOAST_DURATION: Duration = Duration::from_millis(1400);
+pub const COPY_TOAST_MOTION: Duration = Duration::from_millis(160);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -67,6 +71,7 @@ pub enum Action {
     AssignmentBrowse,
     AssignmentDelete,
     BackupFolder,
+    CopyBackupPath,
     Backup,
     Restore,
     Synapse,
@@ -76,7 +81,6 @@ pub enum Action {
     GradientColor(usize),
     SelectTheme,
     ThemeColor(usize),
-    Font,
     ResetTheme,
     SaveEdit,
     CancelEdit,
@@ -116,7 +120,6 @@ pub enum Field {
     KeyBrightness,
     ProfileBrightness,
     Assignment,
-    Font,
 }
 
 impl Field {
@@ -127,7 +130,6 @@ impl Field {
             Self::KeyBrightness => "Key brightness (%)",
             Self::ProfileBrightness => "Profile brightness (%)",
             Self::Assignment => "Key assignment",
-            Self::Font => "Interface font",
         }
     }
 
@@ -136,7 +138,6 @@ impl Field {
             Self::Create | Self::Rename => "Choose a unique profile name.",
             Self::KeyBrightness | Self::ProfileBrightness => "Enter a whole number from 0 to 100.",
             Self::Assignment => "Choose what happens when you press this key.",
-            Self::Font => "Enter a font family, such as Inter or Segoe UI.",
         }
     }
 }
@@ -164,6 +165,7 @@ pub struct App {
     frame_clock: Option<FrameClock>,
     pub drawing: view::RenderCache,
     pub controls_dirty: Cell<bool>,
+    pub copy_toast: Option<Instant>,
     pub notice: String,
     pub error: bool,
     pub hits: Vec<Hit>,
@@ -225,6 +227,7 @@ impl App {
             frame_clock: FrameClock::new(window),
             drawing: view::RenderCache::default(),
             controls_dirty: Cell::new(true),
+            copy_toast: None,
             notice,
             error,
             hits: Vec::new(),
@@ -502,6 +505,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            update(window, |app| app.refresh_editor_font());
             0
         },
         WM_SIZE => {
@@ -556,8 +560,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_LBUTTONUP => {
             update(window, |app| {
                 app.keyboard_focus = None;
-                if let Some(action) = hit(app, l) {
+                if let Some(action) = hit(app, l).filter(|action| *action != Action::CopyBackupPath)
+                {
                     app.action(action);
+                }
+            });
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            update(window, |app| {
+                if hit(app, l) == Some(Action::CopyBackupPath) {
+                    app.action(Action::CopyBackupPath);
                 }
             });
             0
@@ -627,6 +640,30 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 if let Some(runtime) = &app.runtime {
                     runtime.reconnect();
                 }
+            });
+            0
+        }
+        WM_TIMER if w == COPY_TIMER => {
+            update(window, |app| {
+                let elapsed = app
+                    .copy_toast
+                    .map_or(COPY_TOAST_DURATION, |start| start.elapsed());
+                let fade = COPY_TOAST_DURATION - COPY_TOAST_MOTION;
+                let next = if elapsed >= COPY_TOAST_DURATION {
+                    app.copy_toast = None;
+                    None
+                } else if (COPY_TOAST_MOTION..fade).contains(&elapsed) {
+                    Some((fade - elapsed).as_millis() as u32 + 1)
+                } else {
+                    Some(16)
+                };
+                unsafe {
+                    KillTimer(window, COPY_TIMER);
+                    if let Some(ms) = next {
+                        SetTimer(window, COPY_TIMER, ms, None);
+                    }
+                }
+                app.invalidate();
             });
             0
         }
@@ -747,6 +784,7 @@ fn message_loop(path: PathBuf) -> io::Result<()> {
         let class = wide(CLASS);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),

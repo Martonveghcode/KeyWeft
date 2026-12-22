@@ -1,28 +1,26 @@
 use crate::{
     config::{Binding, Profile},
     hid::{Frame, Keyboard},
+    launch::{self, PendingLaunch},
     layout::{MEDIA, PAUSE},
-    wide,
 };
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     io,
     mem::size_of,
-    path::Path,
-    process::Command,
     ptr::null_mut,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{self, Receiver, Sender, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread,
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
-    UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 pub const WM_WORKER: u32 = WM_APP + 2;
@@ -128,13 +126,7 @@ impl Runtime {
             })?;
         thread::Builder::new()
             .name("key-actions".into())
-            .spawn(move || {
-                while let Ok((binding, target)) = action_rx.recv() {
-                    if let Err(error) = execute(&binding, target as HWND) {
-                        notify(Status::AssignmentError(error.to_string()));
-                    }
-                }
-            })?;
+            .spawn(move || action_worker(action_rx, notify))?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("keyboard-input".into())
@@ -347,55 +339,33 @@ fn should_handle(event: &KBDLLHOOKSTRUCT) -> bool {
     event.flags & LLKHF_INJECTED == 0
 }
 
-fn execute(binding: &Binding, target: HWND) -> io::Result<()> {
-    match binding {
-        Binding::Text(text) => insert_text(text, target),
-        Binding::Executable(path) => {
-            let path = Path::new(path);
-            let mut command = Command::new(path);
-            if let Some(directory) = path.parent() {
-                command.current_dir(directory);
+fn action_worker(rx: Receiver<(Binding, usize)>, notify: impl Fn(Status)) {
+    let mut pending: Option<PendingLaunch> = None;
+    loop {
+        let action = if pending.is_some() {
+            rx.recv_timeout(launch::POLL_INTERVAL)
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match action {
+            Ok((binding, origin)) => {
+                pending = None;
+                let origin = origin as HWND;
+                let result = match binding {
+                    Binding::Text(text) => insert_text(&text, origin),
+                    binding => launch::open(&binding, origin).map(|launch| pending = Some(launch)),
+                };
+                if let Err(error) = result {
+                    notify(Status::AssignmentError(error.to_string()));
+                }
             }
-            command.spawn().map(|_| ())
-        }
-        Binding::File(path) => {
-            if !Path::new(path).is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "Assigned file could not be found",
-                ));
+            Err(RecvTimeoutError::Timeout) => {
+                if pending.as_mut().is_some_and(PendingLaunch::finished) {
+                    pending = None;
+                }
             }
-            shell_open(path)
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        Binding::Website(url) => shell_open(url),
-    }
-}
-
-fn shell_open(target: &str) -> io::Result<()> {
-    // File and URL handlers may use COM to dispatch registered shell verbs.
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-    };
-    let status = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) };
-    let code = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            wide(target).as_ptr(),
-            null_mut(),
-            null_mut(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if status >= 0 {
-        unsafe { CoUninitialize() };
-    }
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "Windows could not open the assigned target (shell code {code})"
-        )))
     }
 }
 
@@ -446,6 +416,8 @@ fn insert_text(text: &str, target: HWND) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wide;
+    use std::path::Path;
 
     pub(super) const TEST_KEY: usize = 0x4f4b0321;
 
